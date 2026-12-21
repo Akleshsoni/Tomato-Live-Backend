@@ -12,9 +12,11 @@ from contextlib import contextmanager
 from dotenv import load_dotenv
 from fastapi import HTTPException
 
+from recovery import configure
 from routes import destination, km, plan_pair
 
 load_dotenv()
+vault = configure()
 db = sqlite3.connect(os.getenv("DB_PATH", "tomato.db"), isolation_level=None)
 db.row_factory = sqlite3.Row
 sql = db.execute
@@ -266,11 +268,14 @@ worker_state = {"last_pass": 0.0, "failures": 0}
 async def worker():
     while True:
         try:
+            # Bound each burst to give HTTP and SSE tasks time on the event loop.
+            busy = True
             for _ in range(8):
                 if not dispatch():
+                    busy = False
                     break
             worker_state["last_pass"] = now()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.003 if busy else 0.05)
         except Exception:
             worker_state["failures"] += 1
             logging.getLogger(__name__).exception("Dispatch failed, retrying")

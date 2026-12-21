@@ -223,8 +223,11 @@
           </ol>
           <div class="hint">
             <svg><use href="#pulse" /></svg
-            ><span id="hint"
-              >A 20-second simulation using real API calls and accelerated GPS pings.</span
+            ><span
+              ><strong id="distance"></strong
+              ><span id="hint"
+                >A 20-second simulation using real API calls and accelerated GPS pings.</span
+              ></span
             >
           </div>
         </section>
@@ -246,13 +249,41 @@
           <p id="answer" aria-live="polite">
             Ask about order A during the demo. Answers use the current order record.
           </p>
+          <form id="ask">
+            <input
+              id="question"
+              autocomplete="off"
+              maxlength="500"
+              placeholder="Ask in English, Hindi or Hinglish"
+              aria-label="Question about the selected order"
+              required
+              disabled
+            />
+            <button disabled>Ask</button>
+          </form>
           <div class="chips">
-            <button disabled>Where is my order?</button><button disabled>Why is it late?</button>
+            <button disabled>Where is my order?</button><button disabled>Why is it late?</button
+            ><button lang="hi" disabled>कब आएगा?</button>
           </div>
+          <small id="source"></small>
         </section>
       </div>
+      <details id="monitor" class="panel">
+        <summary>Service health <span id="summary">View metrics</span></summary>
+        <div class="gauges">
+          <div><small>API p95</small><b id="latency">—</b></div>
+          <div><small>Worker heartbeat</small><b id="heartbeat">—</b></div>
+          <div><small>Oldest overdue job</small><b id="overdue">—</b></div>
+          <div><small>Server errors</small><b id="errors">—</b></div>
+        </div>
+        <div class="diagnosis">
+          <span id="advisory" aria-live="polite"></span><button id="refresh">Refresh</button>
+        </div>
+      </details>
       <footer>
         <span>Tomato Live · Aklesh Soni</span
+        ><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener"
+          >Routing © OpenStreetMap contributors</a
         ><a
           href="https://github.com/Akleshsoni/Tomato-Live-Backend/blob/main/ARCHITECTURE.md"
           target="_blank"

@@ -1,0 +1,49 @@
+name: Verify backend
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: recovery_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d recovery_test"
+          --health-interval 5s --health-timeout 4s --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create isolated environment
+        run: |
+          python3.12 -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+      - name: Run HTTP, routing and recovery tests
+        env:
+          TEST_PG: postgresql://postgres@127.0.0.1:5432/recovery_test
+        run: .venv/bin/python -m unittest -v
+      - name: Audit 300 synthetic orders
+        run: .venv/bin/python benchmark.py
+      - name: Verify single-worker Docker startup and bundled assets
+        run: |
+          docker build -t tomato-ci .
+          export JWT_SECRET=$(openssl rand -hex 32)
+          export WEBHOOK_SECRET=$(openssl rand -hex 32)
+          docker run --name tomato-test --detach --publish 127.0.0.1:8099:8000 -e JWT_SECRET -e WEBHOOK_SECRET tomato-ci
+          trap 'docker logs tomato-test; docker rm -f tomato-test' EXIT
+          curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8099/health
+          curl -fsS http://127.0.0.1:8099/api/status
+          curl -fsS http://127.0.0.1:8099/assets/app.js -o /dev/null
+          curl -fsS http://127.0.0.1:8099/openapi.json -o /dev/null

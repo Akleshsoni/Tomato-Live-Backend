@@ -16,11 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
 import demo
+import monitoring
 import schemas
 from limits import limit
+from recovery import checkpoint_loop
 from store import (
     accept,
     actor,
+    db,
     fail,
     now,
     one,
@@ -31,6 +34,7 @@ from store import (
     rider_route,
     sql,
     uid,
+    vault,
     worker,
     worker_state,
     write,
@@ -49,6 +53,8 @@ if not secret:
 @asynccontextmanager
 async def lifespan(app):
     task = asyncio.create_task(worker())
+    stop = asyncio.Event()
+    saver = asyncio.create_task(checkpoint_loop(db, vault, stop)) if vault else None
     try:
         yield
     finally:
@@ -58,11 +64,14 @@ async def lifespan(app):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        if saver:
+            stop.set()
+            await saver
 
 
 app = FastAPI(
     title="Tomato Live",
-    version="1.1",
+    version="1.2",
     responses={
         422: {"model": schemas.ErrorResponse, "description": "Validation error"},
         "default": {
@@ -73,6 +82,9 @@ app = FastAPI(
     lifespan=lifespan,
     description="Create evaluation actors, authorize with the matching role, then follow one order from signed payment to delivery. [Interactive demo](/) · [Setup and test accounts](https://github.com/Akleshsoni/Tomato-Live-Backend#api-walkthrough)",
 )
+
+
+app.add_middleware(monitoring.Observe)
 
 
 def error(code, msg):
@@ -551,7 +563,7 @@ class Ask(BaseModel):
 
 @app.post(
     "/api/support/ask",
-    summary="Check order location or delay",
+    summary="Ask about location, delay, ETA, payment, route or latest event",
     response_model=schemas.SupportReply,
     tags=["Support"],
 )
@@ -559,6 +571,8 @@ async def ask(b: Ask, u: User):
     o = order(b.order_id)
     access(o, u)
     limit("support", u["sub"], 20, 2)
+    if not b.question.strip():
+        fail(422, "Question cannot be blank")
     return answer(o, b.question)
 
 
@@ -606,6 +620,7 @@ async def metrics(u: User):
         )[0],
         "streams": sum(map(len, listeners.values())),
         "worker_failures": worker_state["failures"],
+        "diagnostics": monitoring.diagnostics(),
         "worker_lag_seconds": round(t - worker_state["last_pass"], 3),
     }
 
@@ -650,3 +665,13 @@ async def start_demo(request: Request):
         status_code=201,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get(
+    "/api/status",
+    tags=["Operations"],
+    summary="Anonymous API response times and dispatch health",
+    response_model=schemas.ServiceStatus,
+)
+async def api_status():
+    return JSONResponse(monitoring.status(), headers={"Cache-Control": "no-store"})

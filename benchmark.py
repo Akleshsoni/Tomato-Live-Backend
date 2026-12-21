@@ -97,6 +97,7 @@ async def benchmark(n=300):
         env = dict(
             os.environ,
             ENABLE_EVAL="true",
+            RECOVERY_DATABASE_URL="",
             WEBHOOK_SECRET=secrets.token_hex(),
             JWT_SECRET=secrets.token_hex(),
             DB_PATH=str(db_path),

@@ -19,6 +19,7 @@
   <strong><a href="https://tomato-live-backend.onrender.com">Open live demo</a> ·
   <a href="https://tomato-live-backend.onrender.com/docs">Swagger UI</a> ·
   <a href="https://tomato-live-backend.onrender.com/health">Health check</a> ·
+  <a href="https://tomato-live-backend.onrender.com/api/status">Live metrics</a> ·
   <a href="ARCHITECTURE.md">Architecture</a></strong>
 </p>
 
@@ -45,7 +46,11 @@ The API and dispatch worker run in one FastAPI process. SQLite stores orders, pa
 
 Open [the console](https://tomato-live-backend.onrender.com/) and select **Run live demo**. Two synthetic orders from the same kitchen go through signed payments, the queue and real offer acceptance. Switch between Order A and Order B and ask where the second order is. The second ETA accounts for the first stop until delivery.
 
+Try “मेरा ऑर्डर कब आएगा?”, “payment hua hai?” or “Last update?” in Order support. Open **Service health** for response times and worker lag.
+
 The illustrated map uses accelerated GPS pings to finish in about 20 seconds. A demo has its own rider pool and a short-lived, read-only viewer token. It requires `ENABLE_EVAL=true`. No login or personal location is needed.
+
+Routing data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The [offline graph and extraction notes](roads/README.md) cover central Nagpur. The demo uses estimated road speeds. Outside coverage the API labels the fallback explicitly.
 
 ## Dispatch pipeline
 
@@ -71,7 +76,7 @@ flowchart TD
 | M4 · Dispatch | Outstanding offers reserve capacity. Acceptance rechecks expiry, rider availability and the current assignment under a write lock. |
 | M5 · Tracking | Server-sent events (SSE) deliver updated status, coordinates and ETA. Stale coordinates and ETA return as `null`. |
 | M6 · Payments | HMAC-SHA256 verification over the raw request body, timestamp checks, amount validation and replay protection. |
-| M7 · Support | An offline Naive Bayes classifier identifies tracking and delay questions. Two tools read order facts and classify delay signals. |
+| M7 · Support | An offline Naive Bayes model selects among six intents. Four read-only tools supply order facts and classify delays. Hindi, English and common Hinglish phrases are supported. |
 | G1 and G2 · Testing | HTTP integration tests and a simulator with 100 moving riders and 200 orders by default. |
 | Bonus · Route batching | Two compatible orders share a pickup and ordered drop-offs. The planner checks the detour and adjusts the second ETA. |
 | Bonus · Surge | Search expands from 5 to 10 km when the restaurant has at least 10 ready orders awaiting assignment or an order waits 15 seconds. |
@@ -96,12 +101,12 @@ On 21 December 2026, one test order went from `PLACED` to `DELIVERED` on [Render
 | Local burst · 21 December 2026 | Result |
 | --- | ---: |
 | Orders delivered / riders | 300 / 100 |
-| Elapsed time | 14.97 s |
+| Elapsed time | 9.00 s |
 | Duplicate assignments / capacity violations | 0 / 0 |
 | Peak active orders per rider | 2 |
-| Two-stop routes recorded | 71 |
-| Ready to first offer · median / p95 | 0.042 s / 4.135 s |
-| Ready to acceptance · p95 | 7.323 s |
+| Two-stop routes recorded | 73 |
+| Ready to first offer · median / p95 | 0.040 s / 3.110 s |
+| Ready to acceptance · p95 | 4.281 s |
 
 [Raw results](docs/benchmark.json) · [Reproduce the test](benchmark.py)
 
@@ -158,6 +163,8 @@ For repeatable local runs, copy [.env.example](.env.example) to `.env` and set t
 | `WEBHOOK_SECRET` | Shared signing key for the mock provider. Use the competition's specified test value only on the evaluation deployment. |
 | `ENABLE_EVAL` | Set to `true` to enable the test actor endpoint. Keep disabled outside evaluation and local testing. |
 | `DB_PATH` | Defaults to `tomato.db` locally. The container uses `/data/tomato.db`. |
+| `RECOVERY_DATABASE_URL` | Optional dedicated PostgreSQL URL. Leaving it empty turns off remote snapshots. |
+| `RECOVERY_KEY` | Required with remote snapshots. Use a separate random secret of at least 32 characters. |
 
 ## API walkthrough
 
@@ -236,7 +243,9 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://localhost:8000/api/orders/$ORD
 
 Each SSE data line contains a JSON snapshot. Reconnect for the latest state. Browser clients can use streaming fetch with an Authorization header.
 
-The owner or admin can call `POST /api/support/ask` with either “Where is my order?” or “Why is it late?”.
+The stream reports `eta_seconds`, `distance_m` and `eta_source`. The source is `road`, `straight_line`, `mixed` for journeys using both methods, `stationary`, or `unavailable` when there is no current location. After delivery the stream sends a terminal event and closes.
+
+Call `POST /api/support/ask` with the order owner's token. Admins and scoped demo viewers can also use it. Try “Where is my order?”, “Why is it late?”, “कितना समय लगेगा?”, “Payment hua hai?”, “Is there another stop?” or “Last update?”. The API returns the recorded status, intent, reply language, tool names, ETA and delay signal. A question without a recognized keyword returns `unknown` with the stored status and supported topics.
 
 ```json
 {
@@ -253,7 +262,8 @@ Admins can review the 500 oldest open orders and their delay signals at `GET /ap
 | --- | --- | --- |
 | `GET /api/riders/{id}/route` | Matching rider | Active pickup groups, ordered delivery stops and batch status |
 | `GET /api/orders/{id}/timeline` | Owner, admin or scoped demo viewer | Committed milestones in sequence, with Unix timestamps and dispatch policy |
-| `GET /api/ops/metrics` | Admin | Queue depth, open offers, order counts, worker lag, stream count, surge offers and batch totals |
+| `GET /api/status` | Public | Recent API p95, errors, worker heartbeat, overdue jobs, alerts and whether checkpoints are enabled |
+| `GET /api/ops/metrics` | Admin | Queue, offers, orders, streams, surge and batch counts plus per-route p95, first-offer timing and recovery diagnostics |
 | `POST /api/demo/start` | Evaluation mode | Starts a fixed scenario and returns two synthetic order IDs and an observer token that expires after five minutes |
 
 ## Verification
@@ -264,7 +274,11 @@ Run [the integration suite](test_api.py) against temporary databases and isolate
 python -m unittest -v
 ```
 
-The 13 tests include concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions and a process restart with a pending offer.
+The suite includes concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions a restart with a pending offer, multilingual support, metrics and road routing against a reference Dijkstra search.
+
+One additional test, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposable, empty loopback PostgreSQL database. It restarts the app on a fresh path, checks the original order, pending offer and token, and exercises wrong-key and stale-write handling. The test leaves its checkpoint table in that test database. Never use a production database for this check.
+
+All 18 tests passed locally with a temporary PostgreSQL server. [GitHub Actions](.github/workflows/verify.yml) runs the suite, audits the 300-order simulation and smoke-tests the Docker image on changes to main and pull requests.
 
 Run the benchmark below to start a temporary local server, issue 300 orders, then verify the committed history and database integrity. It uses temporary credentials and removes its own test database on exit.
 
@@ -298,6 +312,16 @@ Use [health](https://tomato-live-backend.onrender.com/health) to check the datab
 > [!IMPORTANT]
 > The free Render instance can sleep and its local SQLite data can disappear on restart or redeployment. For continuous evaluation through 31 January 2027, use one always-on replica with a persistent volume mounted at `/data`, writable by UID 10001. Keep HTTPS and streaming enabled, disable proxy buffering and use the host-provided `PORT`.
 
+### Recovery on a single instance
+
+A writable persistent volume is the simplest way to retain SQLite. For a small demo with ephemeral storage, an optional recovery path saves encrypted snapshots to a separate PostgreSQL database. This option is disabled by default. [View the running configuration flag](https://tomato-live-backend.onrender.com/api/status) in `checkpoint_enabled`. An enabled flag alone does not prove a successful save.
+
+1. Use one isolated database per environment and a role allowed to create and update the checkpoint table. Configure its URL as `RECOVERY_DATABASE_URL` in the host's secret settings. Use a trusted TLS certificate for remote connections.
+2. Generate a separate key once with `python -c "import secrets; print(secrets.token_hex(32))"`. Keep `RECOVERY_KEY` and `JWT_SECRET` stable and outside the repository. Retain them securely for recovery.
+3. Start one instance. Create a test order, wait for a successful checkpoint and check `diagnostics.checkpoint_time` through the admin metrics endpoint. Rehearse restore with a disposable instance and the original instance stopped. See [failure cases](ARCHITECTURE.md#recovery-boundaries).
+
+The test restores a local deployment. The live service needs separate storage configuration. Periodic snapshots cannot guarantee zero data loss or keep the service awake.
+
 ## Project documentation
 
 | File | What to look for |
@@ -306,6 +330,9 @@ Use [health](https://tomato-live-backend.onrender.com/health) to check the datab
 | [main.py](main.py) | API routes, JWT roles, payments and streaming |
 | [store.py](store.py) | SQLite schema, spatial queries, job queue and offer acceptance |
 | [support.py](support.py) | ETA calculation, intent classification and delay signals |
+| [roads.py](roads.py) | Offline A* travel time, snapping, fallback and multi-stop estimates |
+| [monitoring.py](monitoring.py) | Request identifiers, latency windows and worker alerts |
+| [recovery.py](recovery.py) | Optional encrypted checkpoint and startup restore |
 | [routes.py](routes.py) | Two-stop planning and distance calculations |
 | [tracking.py](tracking.py) | Bounded SSE subscriber queues, keepalives and stale-location handling |
 | [demo.py](demo.py) | Isolated scenario using the same HTTP handlers as the API |
@@ -315,10 +342,10 @@ Use [health](https://tomato-live-backend.onrender.com/health) to check the datab
 
 ## Current limitations and future scope
 
-- ETA uses straight-line distance and a fixed speed. Road routing and traffic data would improve arrival estimates.
+- Road estimates cover central Nagpur and use static speeds. The next step is to measure errors against real journeys and add traffic data.
 - The planner pairs at most two ready orders with the same pickup. Their stop order is advisory. Cross-restaurant optimization remains future work.
 - SQLite serializes writes. A multi-instance deployment would need coordinated locking and shared event delivery.
-- Support answers two order-related intents. The classifier uses recorded signals and cannot establish an unobserved cause such as traffic.
+- Support has a small curated vocabulary and handles one primary intent per question. The classifier uses recorded signals and cannot establish an unobserved cause such as traffic.
 - The evaluation API accepts mock prices. A commercial deployment would need server-side pricing and refund handling.
 
 ## AI usage log
@@ -329,5 +356,6 @@ Use [health](https://tomato-live-backend.onrender.com/health) to check the datab
 | 21 Dec 2026 | OpenAI Codex | Checked the deployed health endpoint and Swagger UI, then reorganized this README and documented the remaining verification steps. |
 | 21 Dec 2026 | OpenAI Codex | Ran a live test order with mock payment and SSE tracking, reran the local integration suite and updated both documentation files. |
 | 21 Dec 2026 | OpenAI Codex | Added two-stop planning, restaurant-level surge rules, rate limits, event-driven tracking, a live test console, operational views and response schemas. Expanded the tests and ran browser checks and the database-backed benchmark. |
+| 21 Dec 2026 | OpenAI Codex | Added offline road-time estimates, six support intents, the service health panel, adaptive queue polling, an optional recovery path and CI checks. Ran HTTP, route, browser, recovery and local burst tests. |
 
 The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).

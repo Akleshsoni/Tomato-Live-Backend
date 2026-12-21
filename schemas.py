@@ -87,6 +87,9 @@ class SupportReply(BaseModel):
     rider_id: str | None
     location: Coordinates | None
     eta_seconds: int | None
+    distance_m: int | None
+    eta_source: str
+    language: str
     stops_before: int | None = None
     answer: str
     intent: str
@@ -104,6 +107,29 @@ class Delay(BaseModel):
     reason: str
 
 
+class ServiceStatus(BaseModel):
+    status: str
+    alerts: list[str]
+    uptime_seconds: int
+    sample_count: int
+    response_p95_ms: float | None
+    server_errors: int
+    worker_lag_ms: int
+    oldest_due_ms: int
+    road_coverage: str
+    checkpoint_enabled: bool
+
+
+class Diagnostics(BaseModel):
+    summary: ServiceStatus
+    rate_limited_total: int
+    server_errors_total: int
+    route_p95_ms: dict[str, float]
+    first_offer_p95_ms: float | None
+    checkpoint_time: float | None
+    checkpoint_failures: int
+
+
 class Metrics(BaseModel):
     orders: dict[str, int]
     online_riders: int
@@ -114,3 +140,4 @@ class Metrics(BaseModel):
     streams: int
     worker_failures: int
     worker_lag_seconds: float
+    diagnostics: Diagnostics

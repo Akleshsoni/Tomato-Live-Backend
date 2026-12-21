@@ -119,6 +119,18 @@ function render(run) {
     "#capacity",
     !run ? "2 orders" : rows.filter((r) => r?.rider_id && r.status !== "DELIVERED").length + " / 2",
   );
+  const methods = {
+    road: "Road ETA",
+    straight_line: "Straight-line ETA",
+    mixed: "Mixed ETA",
+    stationary: "At stop",
+  };
+  set(
+    "#distance",
+    next?.distance_m != null
+      ? methods[next.eta_source] + " · " + (next.distance_m / 1000).toFixed(2) + " km to next drop. "
+      : "",
+  );
   set("#eta", done ? "Done" : clock(next?.eta_seconds));
   set("#batch", done ? "Delivered" : paired ? "Batched" : "2 orders");
   set(
@@ -182,7 +194,15 @@ function showLog() {
   }
   if (!log.children.length) log.textContent = "Waiting for events…";
 }
+let questionID = 0;
+function enableAsk(enabled) {
+  all(".chips button, #ask button, #question").forEach((b) => (b.disabled = !enabled));
+}
 function promptSupport() {
+  ++questionID;
+  enableAsk(!!session);
+  $("#question").value = "";
+  set("#source", "");
   set(
     "#answer",
     "Ask about order " +
@@ -201,29 +221,84 @@ all("[data-tab]").forEach(
       promptSupport();
     }),
 );
-all(".chips button").forEach(
-  (btn) =>
-    (btn.onclick = async () => {
-      const run = session,
-        index = selected;
-      if (!run) return;
-      set("#answer", "Checking the order…");
-      try {
-        const response = await api(
-          "/api/support/ask",
-          {
-            method: "POST",
-            body: JSON.stringify({ order_id: run.orders[index], question: btn.textContent }),
-          },
-          run,
-        );
-        const data = await response.json();
-        if (run === session && index === selected) set("#answer", data.answer);
-      } catch (e) {
-        set("#answer", e.message + ". Start another run for a fresh session.");
-      }
-    }),
-);
+async function ask(question) {
+  const run = session,
+    index = selected;
+  if (!run || !question.trim()) return;
+  const id = ++questionID;
+  enableAsk(false);
+  set("#answer", "Checking the order…");
+  set("#source", "");
+  try {
+    const response = await api(
+      "/api/support/ask",
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({ order_id: run.orders[index], question }),
+      },
+      run,
+    );
+    const data = await response.json();
+    if (id !== questionID) return;
+    set("#answer", data.answer);
+    const labels = {
+      get_order_tracking: "Tracking",
+      classify_delay: "Delay check",
+      get_latest_event: "Timeline",
+      get_payment_state: "Payment",
+    };
+    set(
+      "#source",
+      "Order " +
+        (index ? "B" : "A") +
+        " · " +
+        new Date().toLocaleTimeString("en-GB") +
+        " · " +
+        data.tools.map((t) => labels[t] || t).join(" + "),
+    );
+    $("#question").value = "";
+  } catch (e) {
+    if (id === questionID) set("#answer", e.message + ". Try again or start a new demo.");
+  } finally {
+    if (id === questionID) enableAsk(true);
+  }
+}
+all(".chips button").forEach((btn) => (btn.onclick = () => ask(btn.textContent)));
+$("#ask").onsubmit = (event) => {
+  event.preventDefault();
+  ask($("#question").value);
+};
+
+async function refresh() {
+  $("#refresh").disabled = true;
+  set("#summary", "Checking…");
+  try {
+    const data = await (await api("/api/status", { signal: AbortSignal.timeout(10000) })).json();
+    set("#summary", data.status === "ok" ? "Healthy" : "Needs attention");
+    set("#latency", data.response_p95_ms == null ? "No samples" : data.response_p95_ms + " ms");
+    set("#heartbeat", data.worker_lag_ms + " ms ago");
+    set("#overdue", data.oldest_due_ms + " ms");
+    set("#errors", data.server_errors + " / " + data.sample_count);
+    set(
+      "#advisory",
+      [
+        ...data.alerts,
+        "Last " + data.sample_count + " API responses · " + new Date().toLocaleTimeString("en-GB"),
+      ].join(" · "),
+    );
+  } catch {
+    set("#summary", "Unavailable");
+    ["#latency", "#heartbeat", "#overdue", "#errors"].forEach((key) => set(key, "—"));
+    set("#advisory", "Could not fetch the latest metrics.");
+  } finally {
+    $("#refresh").disabled = false;
+  }
+}
+$("#monitor").ontoggle = () => {
+  if ($("#monitor").open) refresh();
+};
+$("#refresh").onclick = refresh;
 
 async function timeline(run, n) {
   const r = await api(
@@ -282,17 +357,19 @@ $("#run").onclick = async () => {
   render(null);
   promptSupport();
   set("#log", "Creating two test orders…");
-  all(".chips button").forEach((b) => (b.disabled = true));
+
   try {
     const resp = await api("/api/demo/start", { method: "POST", signal: ctl.signal });
     const run = { ...(await resp.json()), snapshots: [], events: [], controller: ctl };
     session = run;
-    all(".chips button").forEach((b) => (b.disabled = false));
+    enableAsk(true);
     await Promise.all([watch(run, 0), watch(run, 1)]);
     moveTo(paths.length - 1);
     set("#run span", "Run again");
   } catch (e) {
     ctl.abort();
+    session = null;
+    promptSupport();
     $(".mapstate").classList.remove("running");
     set("#state", "Demo interrupted");
     set(

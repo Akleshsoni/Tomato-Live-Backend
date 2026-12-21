@@ -11,3 +11,8 @@
 !web/
 !web/**
 !schemas.py
+!monitoring.py
+!roads.py
+!recovery.py
+!roads/
+!roads/nagpur.json.gz

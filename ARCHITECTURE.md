@@ -45,6 +45,7 @@ flowchart TD
     C --> B
     B --> T["Tracking snapshot"]
     G --> T
+    D[("Local road graph")] --> T
     T --> S["Customer SSE stream"]
     T --> H["Support answers"]
 ```
@@ -54,6 +55,9 @@ flowchart TD
 | [main.py](main.py) | Starts the worker, validates JWTs and input, enforces order transitions, verifies webhooks and serves SSE. |
 | [store.py](store.py) | Defines the schema, transaction boundaries, nearest-rider search, job loop and acceptance checks. |
 | [support.py](support.py) | Builds tracking snapshots, estimates arrival and classifies support questions and delay signals. |
+| [roads.py](roads.py) | Computes road-based leg times locally and marks approximate legs. |
+| [monitoring.py](monitoring.py) | Tracks HTTP timings and worker health without keeping request data. |
+| [recovery.py](recovery.py) | Optionally saves and restores encrypted SQLite snapshots through PostgreSQL. |
 
 ## Data model
 
@@ -149,7 +153,7 @@ sequenceDiagram
 
 The API compares server time to `expires` inside the transaction. Even if the worker is late, acceptance at or after the deadline fails. For 30 seconds after expiry the search skips that rider for this order. If nobody qualifies, the worker schedules a retry one second later.
 
-The worker handles up to eight due jobs per pass and sleeps for 50 ms between passes. Jobs survive process restarts when the database file survives. If an assigned rider stops sending pings, the order stays assigned and tracking becomes unavailable.
+The worker handles up to eight due jobs per pass and yields for 3 ms after a full pass. When the queue has no more due work it sleeps for 50 ms. Jobs survive process restarts when the database file survives. If an assigned rider stops sending pings, the order stays assigned and tracking becomes unavailable.
 
 ## Route batching
 
@@ -186,11 +190,19 @@ These four snapshots came from a single connection on 21 December 2026. The ride
 | 3 | `PICKED_UP` | 101 s | A new rider ping shortens the remaining distance. |
 | 4 | `DELIVERED` | `null` | The final event clears location and ETA. |
 
-The model assumes 20 km/h, or 180 seconds per kilometre. Before pickup, it adds rider-to-restaurant and restaurant-to-customer distances plus the handoff. After pickup it uses the direct rider-to-customer distance. Missing assignment or a stale ping yields a null location and ETA.
+### How ETA is calculated
+
+The preceding example is outside road coverage. In central Nagpur the service loads a [derived OpenStreetMap database](roads/README.md) into memory. Routing data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0. A grid limits the nearest-node search to nine cells. A* minimizes travel time on directed edges. The heuristic divides straight-line distance by the highest modeled speed of 32 km/h. That lower bound never overestimates the remaining modeled time. The cache holds up to 4,096 node pairs and 2,048 recent snaps.
+
+Each leg includes access to both snapped nodes. A missing route, two different points snapping to one node, or a point outside coverage triggers a straight-line estimate at 20 km/h. The response names the method. Both identical coordinates produce zero travel time. Pickup adds 60 seconds until the order is collected. A preceding stop adds its journey and 30 seconds. The final sum is rounded up to a whole second. An unassigned order or stale GPS yields a null location and ETA.
+
+Rider selection and the batch detour check still use geographic distance. The road graph is used for customer arrival estimates. This keeps graph search outside the dispatch transaction. The server uses static speeds and cannot observe traffic jams or turn restrictions.
 
 ### Support and delay classification
 
-After checking ownership, a local Naive Bayes classifier selects status or delay wording. Both intents call `get_order_tracking` and `classify_delay`. The answer uses the same snapshot as the SSE endpoint. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
+After access checks, a local multinomial Naive Bayes classifier scores recognized words against six curated vocabularies with add-one smoothing. The intents are status, delay, ETA, payment, timeline and batch. Devanagari or recognized Hinglish phrases select Hindi replies. Unknown words alone trigger a list of supported topics. This small model can misclassify mixed or ambiguous questions.
+
+Each reply calls `get_order_tracking` and `classify_delay`. Payment and timeline questions also call `get_payment_state` or `get_latest_event`. Only these read-only functions supply facts. The API reports their names. No prompt can invoke a write operation or supply a different order through the question. The tracking tool shares its snapshot with SSE. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
 
 The admin view at `GET /api/ops/delays` returns up to 500 open orders. Signals include pending payment, restaurant acceptance, rider availability and stale GPS. Preparation over 15 minutes, pickup over 10 minutes after assignment and delivery over 30 minutes trigger duration flags. The service has no traffic or incident feed, so it cannot infer the underlying cause.
 
@@ -210,6 +222,16 @@ Token buckets use monotonic time and retain at most 20,000 keys per process. Rej
 
 The health endpoint reads the job table and requires a successful worker pass within ten seconds. The admin metrics endpoint reports counts across the database, including demo traffic, and process-local worker and stream statistics. The benchmark always uses its own empty file.
 
+### Operational signals
+
+The service returns an `X-Request-ID` response header. The middleware times response headers, so a long SSE connection contributes its startup time. It keeps the last 512 API samples excluding the public status probe and 128 per route template. Slow requests and server errors log the route template and request ID. A five-second worker or job lag raises an alert. With at least 20 samples, p95 over one second or a 5xx share above 5% also raises an alert. These counters reset after restart. The admin first-offer p95 is derived from up to 500 recent first offers and their READY events. It excludes orders still waiting, so check the queue lag alongside it.
+
+### Recovery boundaries
+
+SQLite is authoritative while the single worker runs. If enabled, a background thread creates a consistent SQLite backup after changes at 30-second intervals and on graceful shutdown. It encrypts the bytes with Fernet and writes one revisioned row in a dedicated PostgreSQL database. Remote connections require certificate verification. A conditional update rejects a stale revision. A lost response after commit can require a restart to reload the revision.
+
+On startup the service checks the checkpoint before initializing tables. A missing local file is restored by decrypting, validating SQLite integrity, foreign keys and the orders table, then atomically renaming a temporary file. A surviving file takes precedence. Startup fails if configured storage is unreachable or the key is wrong. Keep the original file and storage paired, stop the first instance before moving and never run concurrent writers. This is a recovery aid for small demos. The single row offers no historical rollback, the size limit is 16 MiB and a crash can lose all updates since the last successful save. The admin view reports failures and checkpoint time. Regular tested backups and a persistent primary remain necessary for production.
+
 ## Trade-offs
 
 | Choice | Limitation | Next step |
@@ -217,7 +239,7 @@ The health endpoint reads the job table and requires a successful worker pass wi
 | Single SQLite writer and local job table | Long queries block the event loop. Ephemeral hosting can erase orders and jobs. | Use persistent storage now. For multiple replicas, move to PostgreSQL/PostGIS with row locks and a transactional outbox. |
 | In-process SSE queues | Slow subscribers may miss intermediate snapshots. Separate replicas would not share events. | Use shared event delivery with replay cursors for multiple instances. |
 | Assignment retained after signal loss | A silent rider can leave an order stranded. | Add an operator recovery flow that verifies custody before reassignment. |
-| Straight-line ETA | Roads, traffic and multi-stop routes are absent. | Incorporate routing data and measure prediction error. |
+| Offline road graph | The extract has limited coverage and assumed speeds. | Extend coverage and measure error against observed journeys. |
 | Evaluation-only pricing and accounts | Clients supply mock prices. The actor endpoint can create test identities. | Disable evaluation hooks outside testing and add catalog pricing, managed identity, refunds and monitoring. |
 
 At 50,000 daily orders the average arrival rate is about 0.58 orders per second. Peak-hour latency, long-running connections and recovery under load need separate measurements. See [local benchmark results](README.md#benchmark-results) and [integration tests](test_api.py) for the current evidence.

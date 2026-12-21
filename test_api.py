@@ -30,6 +30,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             JWT_SECRET=secrets.token_hex(),
             WEBHOOK_SECRET=self.secret,
             ENABLE_EVAL="true",
+            RECOVERY_DATABASE_URL="",
             DB_PATH=path,
         )
         self.env, self.port = env, port
@@ -437,6 +438,16 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             "SELECT rider_id FROM orders WHERE id=?", (i,)
         ).fetchone()[0]
         self.assertNotIn(plan, [self.a["id"], self.b["id"]])
+        reply = (
+            await self.c.post(
+                "support/ask",
+                headers=headers,
+                json={"order_id": i, "question": "कब आएगा?"},
+            )
+        ).json()
+        self.assertEqual(reply["eta_source"], "road")
+        self.assertGreater(reply["distance_m"], 0)
+        self.assertIn(str(reply["eta_seconds"]), reply["answer"])
 
     async def test_sse_visibility_and_fast_transitions(self):
         i = await self.ready()
@@ -463,6 +474,107 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             "GET", f"orders/{i}/track", headers=auth(self.user)
         ) as response:
             self.assertIn("DELIVERED", (await response.aread()).decode())
+
+    async def test_support_languages_and_provenance(self):
+        order = (await self.create()).json()
+
+        async def ask(q, owner=None):
+            return await self.c.post(
+                "support/ask",
+                headers=auth(owner or self.user),
+                json={"order_id": order["id"], "question": q},
+            )
+
+        for question, intent, lang in [
+            ("मेरा ऑर्डर कहाँ है?", "status", "hi"),
+            ("order kab aayega?", "eta", "hi"),
+            ("why is it late?", "delay", "en"),
+            ("क्या रूट में दूसरा स्टॉप है?", "batch", "hi"),
+            ("last update?", "timeline", "en"),
+            ("पेमेंट हुआ?", "payment", "hi"),
+            ("invent a story", "unknown", "en"),
+        ]:
+            data = (await ask(question)).json()
+            self.assertEqual((data["intent"], data["language"]), (intent, lang))
+            self.assertEqual(data["status"], "PLACED")
+            self.assertIsNone(data["eta_seconds"])
+            self.assertEqual(data["delay_reason"], "AWAITING_PAYMENT")
+            if intent == "payment":
+                self.assertIn("get_payment_state", data["tools"])
+                self.assertIn("नहीं", data["answer"])
+            if intent == "timeline":
+                self.assertIn("get_latest_event", data["tools"])
+        self.assertEqual((await ask("   ")).status_code, 422)
+        self.assertEqual((await ask("payment", self.other)).status_code, 403)
+        await self.c.post("payments/webhook", **signed(payment(order), self.secret))
+        self.assertIn("Payment confirmed", (await ask("Did I pay?")).json()["answer"])
+
+    async def test_public_health_and_private_timings(self):
+        i = await self.ready()
+        await self.offer(self.a)
+        result = await self.c.get("status")
+        self.assertEqual(result.headers["Cache-Control"], "no-store")
+        self.assertRegex(result.headers["x-request-id"], r"^[a-f0-9]{32}$")
+        self.assertNotIn(i, result.text)
+        self.assertEqual(result.json()["status"], "ok")
+        self.assertIsNotNone(result.json()["response_p95_ms"])
+        self.assertEqual(
+            (await self.c.get("ops/metrics", headers=auth(self.user))).status_code, 403
+        )
+        diagnostics = (await self.c.get("ops/metrics", headers=self.admin())).json()[
+            "diagnostics"
+        ]
+        self.assertIsNotNone(diagnostics["first_offer_p95_ms"])
+        self.assertIn("POST /api/orders/{id}/status", diagnostics["route_p95_ms"])
+        self.assertNotIn(i, json.dumps(diagnostics))
+
+    @unittest.skipUnless(
+        os.getenv("TEST_PG"), "Optional local PostgreSQL recovery test"
+    )
+    async def test_loss_of_local_disk(self):
+        from urllib.parse import urlparse
+
+        import psycopg
+        from cryptography.fernet import InvalidToken
+
+        from recovery import Vault
+
+        url = os.environ["TEST_PG"]
+        self.assertIn(urlparse(url).hostname, ("localhost", "127.0.0.1", "::1"))
+        with psycopg.connect(url) as conn:
+            self.assertIsNone(
+                conn.execute("SELECT to_regclass('tomato_checkpoint')").fetchone()[0],
+                "Use an empty test database",
+            )
+        self.proc.terminate()
+        await asyncio.to_thread(self.proc.wait, 5)
+        secret = secrets.token_hex()
+        self.env.update(RECOVERY_DATABASE_URL=url, RECOVERY_KEY=secret)
+        await self.start_server()
+        i = await self.ready()
+        offer = await self.offer(self.a)
+        self.proc.terminate()
+        await asyncio.to_thread(self.proc.wait, 10)
+        old_path = self.env["DB_PATH"]
+        fresh = old_path + ".fresh"
+        with psycopg.connect(url) as conn:
+            encrypted = conn.execute(
+                "SELECT payload FROM tomato_checkpoint"
+            ).fetchone()[0]
+            self.assertNotIn(i.encode(), bytes(encrypted))
+        with self.assertRaises(InvalidToken):
+            Vault(fresh, url, secrets.token_hex()).restore()
+        self.assertFalse(os.path.exists(fresh))
+        self.env.update(DB_PATH=fresh)
+        await self.start_server()
+        self.assertTrue((await self.c.get("status")).json()["checkpoint_enabled"])
+        self.assertEqual((await self.create()).json()["id"], i)
+        self.assertEqual(await self.offer(self.a), offer)
+        self.assertEqual(
+            (await self.c.post(offer, headers=auth(self.a))).status_code, 200
+        )
+        with self.assertRaisesRegex(RuntimeError, "newer checkpoint"):
+            Vault(old_path, url, secret).save()
 
 
 class Routing(unittest.TestCase):
