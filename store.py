@@ -6,9 +6,25 @@ from dotenv import load_dotenv
 from fastapi import HTTPException
 
 load_dotenv()
-db = sqlite3.connect(os.getenv("DB_PATH", "tomato.db"), isolation_level=None)
-db.row_factory = sqlite3.Row
-sql = db.execute
+postgres = bool(os.getenv("DATABASE_URL"))
+if postgres:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    db = psycopg.connect(
+        os.environ["DATABASE_URL"],
+        autocommit=True,
+        row_factory=dict_row,
+        connect_timeout=8,
+    )
+
+    def sql(query, args=()):
+        return db.execute(query.replace("?", "%s"), args)
+
+else:
+    db = sqlite3.connect(os.getenv("DB_PATH", "tomato.db"), isolation_level=None)
+    db.row_factory = sqlite3.Row
+    sql = db.execute
 
 
 def one(query, *args):
@@ -29,6 +45,12 @@ def fail(code, message):
 
 @contextmanager
 def write():
+    if postgres:
+        with db.transaction():
+            # All application writers share the same ordering, including dispatch.
+            sql("SELECT pg_advisory_xact_lock(79823511)")
+            yield
+        return
     sql("BEGIN IMMEDIATE")
     try:
         yield
@@ -39,13 +61,11 @@ def write():
         raise
 
 
-db.executescript("""
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
+schema = """
 CREATE TABLE IF NOT EXISTS actors(
  seq INTEGER PRIMARY KEY,id TEXT UNIQUE,role TEXT,capacity INTEGER,
  lat REAL,lng REAL,seen REAL DEFAULT 0,last_ping REAL DEFAULT 0);
-CREATE VIRTUAL TABLE IF NOT EXISTS geo USING rtree(seq,south,north,west,east);
+
 CREATE TABLE IF NOT EXISTS orders(
  id TEXT PRIMARY KEY, customer_id TEXT REFERENCES actors(id),restaurant_id TEXT REFERENCES actors(id),
  idem TEXT, payload TEXT,total INTEGER,status TEXT, paid INTEGER DEFAULT 0,
@@ -59,7 +79,37 @@ CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,order_id TEXT REFERENCES o
 CREATE UNIQUE INDEX IF NOT EXISTS exclusive_offer ON offers(order_id) WHERE state IN ('open','accepted');
 CREATE INDEX IF NOT EXISTS reservations ON offers(rider_id,state,expires);
 CREATE INDEX IF NOT EXISTS attempts ON offers(order_id,expires);
-""")
+"""
+if postgres:
+    with write():
+        if not one("SELECT 1 FROM pg_extension WHERE extname='postgis'"):
+            raise RuntimeError("Enable PostGIS before starting Tomato")
+        db.execute(
+            schema.replace(
+                "seq INTEGER PRIMARY KEY", "seq BIGSERIAL PRIMARY KEY"
+            ).replace(" REAL", " DOUBLE PRECISION")
+        )
+        sql("""CREATE INDEX IF NOT EXISTS actor_location ON actors USING gist
+        ((ST_SetSRID(ST_MakePoint(lng,lat),4326)::geography)) WHERE role='rider'""")
+else:
+    db.executescript(
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;"
+        + schema
+        + "CREATE VIRTUAL TABLE IF NOT EXISTS geo USING rtree(seq,south,north,west,east);"
+    )
+
+
+def recover():
+    # Restore missing timers without creating a second reservation.
+    with write():
+        sql(
+            """INSERT INTO jobs(order_id,due)
+            SELECT o.id, COALESCE(f.expires, ?) FROM orders o
+            LEFT JOIN offers f ON f.order_id=o.id AND f.state='open'
+            WHERE o.status='READY' AND o.rider_id IS NULL
+            ON CONFLICT(order_id) DO NOTHING""",
+            (now(),),
+        )
 
 
 def actor(a):
@@ -75,6 +125,8 @@ def order(i):
 
 def ping(a, lat, lng):
     sql("UPDATE actors SET lat=?,lng=?,seen=? WHERE id=?", (lat, lng, now(), a))
+    if postgres:
+        return
     sql(
         "INSERT OR REPLACE INTO geo VALUES(?,?,?,?,?)",
         (actor(a)["seq"], lat, lat, lng, lng),
@@ -92,14 +144,35 @@ def km(a, b, x, y):
 
 def load(r):
     return one(
-        "SELECT count(*) FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",
+        "SELECT count(*) AS n FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",
         r,
-    )[0]
+    )["n"]
 
 
 def nearest(o, t, radius):
     shop = actor(o["restaurant_id"])
     x, y = shop["lat"], shop["lng"]
+    if postgres:
+        row = one(
+            """
+        WITH target AS (SELECT ST_SetSRID(ST_MakePoint(?,?),4326)::geography AS pt)
+        SELECT a.id FROM actors a CROSS JOIN target
+        WHERE a.role='rider' AND a.seen>?
+        AND ST_DWithin(ST_SetSRID(ST_MakePoint(a.lng,a.lat),4326)::geography,pt,?,false)
+        AND NOT EXISTS(SELECT 1 FROM offers f WHERE f.order_id=? AND f.rider_id=a.id AND f.expires>?)
+        AND a.capacity > (SELECT count(*) FROM orders WHERE rider_id=a.id AND status IN ('READY','PICKED_UP'))
+          + (SELECT count(*) FROM offers WHERE rider_id=a.id AND state='open' AND expires>?)
+        ORDER BY ST_SetSRID(ST_MakePoint(a.lng,a.lat),4326)::geography <-> pt, a.seq LIMIT 1
+        """,
+            y,
+            x,
+            t - 60,
+            radius * 1000,
+            o["id"],
+            t - 30,
+            t,
+        )
+        return row and row["id"]
     dx = radius / 110
     dy = dx / max(0.000001, math.cos(math.radians(min(90, abs(x) + dx))))
     if abs(y) + dy >= 180:
@@ -115,9 +188,9 @@ def nearest(o, t, radius):
     best = None
     for r in rows:
         d = km(x, y, r["lat"], r["lng"])
-        if d <= radius and (best is None or d < best[0]):
-            best = (d, r["id"])
-    return best and best[1]
+        if d <= radius and (best is None or (d, r["seq"]) < best[:2]):
+            best = (d, r["seq"], r["id"])
+    return best and best[2]
 
 
 def dispatch():
@@ -126,7 +199,7 @@ def dispatch():
         job = one("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 1", t)
         if not job:
             return False
-        i = job[0]
+        i = job["order_id"]
         o = order(i)
         sql(
             "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",

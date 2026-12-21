@@ -7,7 +7,20 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
 from pydantic import BaseModel, Field, ConfigDict
-from store import sql, one, uid, now, actor, order, write, accept, ping, worker, fail
+from store import (
+    sql,
+    one,
+    uid,
+    now,
+    actor,
+    order,
+    write,
+    accept,
+    ping,
+    worker,
+    fail,
+    recover,
+)
 from support import snapshot, answer, delay
 
 key = os.environ["JWT_SECRET"]
@@ -20,6 +33,7 @@ if not secret:
 
 @asynccontextmanager
 async def lifespan(app):
+    recover()
     task = asyncio.create_task(worker())
     try:
         yield
@@ -59,7 +73,7 @@ async def home():
 
 @app.get("/health")
 async def health():
-    return {"ok": one("SELECT 1")[0] == 1}
+    return {"ok": one("SELECT 1 AS ok")["ok"] == 1}
 
 
 def token(i, role):
