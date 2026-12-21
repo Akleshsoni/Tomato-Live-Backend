@@ -43,7 +43,16 @@ jobs:
           export WEBHOOK_SECRET=$(openssl rand -hex 32)
           docker run --name tomato-test --detach --publish 127.0.0.1:8099:8000 -e JWT_SECRET -e WEBHOOK_SECRET tomato-ci
           trap 'docker logs tomato-test; docker rm -f tomato-test' EXIT
-          curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8099/health
+          # A published Docker port can reset connections while Uvicorn is importing.
+          for attempt in {1..25}; do
+            if curl --max-time 2 -fsS http://127.0.0.1:8099/health; then
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' tomato-test)" != true ] || [ "$attempt" = 25 ]; then
+              exit 1
+            fi
+            sleep 1
+          done
           curl -fsS http://127.0.0.1:8099/api/status
           curl -fsS http://127.0.0.1:8099/assets/app.js -o /dev/null
           curl -fsS http://127.0.0.1:8099/openapi.json -o /dev/null

@@ -94,6 +94,8 @@ On 21 December 2026, one test order went from `PLACED` to `DELIVERED` on [Render
 | Live tracking | One SSE connection reported `READY`, `PICKED_UP`, a location update and `DELIVERED`. The remaining ETA fell from 201 to 101 seconds after the rider moved. |
 | Support | The delay answer identified the missing payment. After pickup, the tracking answer matched the stream's 101-second ETA. |
 
+On the v1.2 deployment, the two-order demo reached `DELIVERED` on both streams. The second order reported a preceding stop, then removed it after the first delivery. Hindi ETA, Hinglish payment and English timeline replies included their tool names. The central Nagpur route reported `eta_source=road`.
+
 [See the event-by-event walkthrough](ARCHITECTURE.md#live-tracking) · [Try the API](#api-walkthrough)
 
 ## Benchmark results
@@ -111,6 +113,20 @@ On 21 December 2026, one test order went from `PLACED` to `DELIVERED` on [Render
 [Raw results](docs/benchmark.json) · [Reproduce the test](benchmark.py)
 
 This local run used one restaurant, one customer, co-located destinations and two-second simulated trips. The client sent the entire order burst before accepting offers. With 200 available slots, some of the 300 orders had to wait for capacity. The audit replayed committed assignments and deliveries, checked foreign keys and confirmed an empty queue. Results vary by machine. The organizer's simulator and sustained daily traffic have yet to be evaluated.
+
+### Paced traffic with one tracking subscription per order
+
+The [second local run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
+
+| Local measurement | Result |
+| --- | ---: |
+| Deliveries completed / customer streams verified | 300 / 300 |
+| Total time including pacing | 114.65 s |
+| Ready to first offer · p95 | 0.050 s |
+| Ready to acceptance · p95 | 0.384 s |
+| Duplicate assignments / capacity violations | 0 / 0 |
+
+[The test driver](paced.py) checks the order and rider on every stream, a non-null ETA before pickup, a pickup event and a terminal delivery with no ETA. The 300 streams are spread over the run. This measures local HTTP behavior under a specific workload. Public network latency, cold starts and the competition's workload can change the results.
 
 ## Run the project
 
@@ -280,10 +296,11 @@ One additional test, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposa
 
 All 18 tests passed locally with a temporary PostgreSQL server. [GitHub Actions](.github/workflows/verify.yml) runs the suite, audits the 300-order simulation and smoke-tests the Docker image on changes to main and pull requests.
 
-Run the benchmark below to start a temporary local server, issue 300 orders, then verify the committed history and database integrity. It uses temporary credentials and removes its own test database on exit.
+Choose either workload below to start a temporary local server, issue 300 orders, then verify the committed history and database integrity. It uses temporary credentials and removes its own test database on exit.
 
 ```bash
 python benchmark.py
+python benchmark.py --paced
 ```
 
 For a simulation, run a fresh local server and set the same `WEBHOOK_SECRET` in a second terminal. The simulator reads the shell environment directly. Choose one command per run.
@@ -357,5 +374,6 @@ The test restores a local deployment. The live service needs separate storage co
 | 21 Dec 2026 | OpenAI Codex | Ran a live test order with mock payment and SSE tracking, reran the local integration suite and updated both documentation files. |
 | 21 Dec 2026 | OpenAI Codex | Added two-stop planning, restaurant-level surge rules, rate limits, event-driven tracking, a live test console, operational views and response schemas. Expanded the tests and ran browser checks and the database-backed benchmark. |
 | 21 Dec 2026 | OpenAI Codex | Added offline road-time estimates, six support intents, the service health panel, adaptive queue polling, an optional recovery path and CI checks. Ran HTTP, route, browser, recovery and local burst tests. |
+| 21 Dec 2026 | OpenAI Codex | Rechecked the public order lifecycle and two-stop tracking, added the paced workload, recorded local measurements and adjusted the Docker readiness check to tolerate startup connection resets. |
 
 The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).

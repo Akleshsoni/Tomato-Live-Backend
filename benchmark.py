@@ -1,5 +1,6 @@
 """Start a temporary local server, drive real HTTP requests, then audit its event history."""
 
+import argparse
 import asyncio
 import json
 import math
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import httpx
 
+from paced import run_paced
 from simulate import run
 
 
@@ -87,7 +89,7 @@ def audit(db, n):
     }
 
 
-async def benchmark(n=300):
+async def benchmark(n=300, paced=False):
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "benchmark.db"
         with socket.socket() as sock:
@@ -129,7 +131,8 @@ async def benchmark(n=300):
                 else:
                     raise RuntimeError("Local service failed to start")
             start = time.monotonic()
-            await asyncio.wait_for(run(url, n, env["WEBHOOK_SECRET"]), 120)
+            workload = run_paced if paced else run
+            extra = await asyncio.wait_for(workload(url, n, env["WEBHOOK_SECRET"]), 120)
             elapsed = round(time.monotonic() - start, 2)
         finally:
             proc.terminate()
@@ -137,7 +140,11 @@ async def benchmark(n=300):
         db = sqlite3.connect(db_path)
         try:
             report = audit(db, n)
-            print(json.dumps({"elapsed_seconds": elapsed, **report}, indent=2))
+            print(
+                json.dumps(
+                    {"elapsed_seconds": elapsed, **report, **(extra or {})}, indent=2
+                )
+            )
         finally:
             db.close()
 
@@ -145,4 +152,10 @@ async def benchmark(n=300):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run without -O so validation stays enabled")
-    asyncio.run(benchmark())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--paced",
+        action="store_true",
+        help="Run 30 waves across 5 kitchens with customer SSE streams",
+    )
+    asyncio.run(benchmark(paced=parser.parse_args().paced))
