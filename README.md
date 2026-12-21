@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#project-overview">Overview</a> ·
   <a href="#dispatch-pipeline">Dispatch</a> ·
+  <a href="#live-order-check">Live check</a> ·
   <a href="#benchmark-results">Results</a> ·
   <a href="#run-the-project">Run locally</a> ·
   <a href="#api-walkthrough">API walkthrough</a> ·
@@ -59,12 +60,26 @@ flowchart TD
 | M1 · Access | JWT roles for customers, restaurants, riders and admins. Request validation and consistent JSON errors. |
 | M2 · Orders | Customer-scoped idempotency keys, legal status transitions and cancellation rules. |
 | M3 · Locations | Five-second rider pings. Riders become ineligible after 60 seconds of silence. |
-| M4 · Dispatch | Outstanding offers reserve capacity. Acceptance rechecks expiry, availability and order ownership under a write lock. |
+| M4 · Dispatch | Outstanding offers reserve capacity. Acceptance rechecks expiry, rider availability and the current assignment under a write lock. |
 | M5 · Tracking | Server-sent events (SSE) deliver updated status, coordinates and ETA. Stale coordinates and ETA return as `null`. |
 | M6 · Payments | HMAC-SHA256 verification over the raw request body, timestamp checks, amount validation and replay protection. |
 | M7 · Support | An offline Naive Bayes classifier identifies tracking and delay questions. Two tools read order facts and classify delay signals. |
 | G1 and G2 · Testing | HTTP integration tests and a simulator with 100 moving riders and 200 orders by default. |
 | Bonus | Search radius expands from 5 km to 10 km at 20 due jobs. Rider location updates are limited to 10 per second. |
+
+## Live order check
+
+On 21 December 2026, one test order went from `PLACED` to `DELIVERED` on [Render](https://tomato-live-backend.onrender.com/docs). The test used two riders, two customer accounts, one restaurant and a signed mock payment.
+
+| Check | Observed response |
+| --- | --- |
+| Order retry and access | A retry returned the same order ID. The second customer received HTTP 403. |
+| Payment | The restaurant could not accept the unpaid order. The webhook rejected a bad signature (401), accepted the signed event (200) and rejected a replay (409). |
+| Dispatch | Only the closer rider received the offer. The first acceptance succeeded and repeating it returned 409. |
+| Live tracking | One SSE connection reported `READY`, `PICKED_UP`, a location update and `DELIVERED`. The remaining ETA fell from 201 to 101 seconds after the rider moved. |
+| Support | The delay answer identified the missing payment. After pickup, the tracking answer matched the stream's 101-second ETA. |
+
+[See the event-by-event walkthrough](ARCHITECTURE.md#live-tracking) · [Try the API](#api-walkthrough)
 
 ## Benchmark results
 
@@ -249,7 +264,7 @@ docker build -t tomato .
 docker run --env-file .env -p 8000:8000 -v tomato-data:/data tomato
 ```
 
-The [Render deployment](https://tomato-live-backend.onrender.com) served the health check and Swagger UI on 21 December 2026. Full order processing on the hosted service remains unverified.
+Use [health](https://tomato-live-backend.onrender.com/health) for a basic database check and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Restart recovery, continuous uptime and hosted load performance remain unverified.
 
 > [!IMPORTANT]
 > The free Render instance can sleep and its local SQLite data can disappear on restart or redeployment. For continuous evaluation through 31 January 2027, use one always-on replica with a persistent volume mounted at `/data`, writable by UID 10001. Keep HTTPS and streaming enabled, disable proxy buffering and use the host-provided `PORT`.
@@ -278,3 +293,4 @@ The [Render deployment](https://tomato-live-backend.onrender.com) served the hea
 | --- | --- | --- |
 | 21 Dec 2026 | OpenAI Codex | Generated the initial implementation, tests, simulator, Docker configuration and documentation from the competition brief. Ran local integration tests and a simulated workload. |
 | 21 Dec 2026 | OpenAI Codex | Checked the deployed health endpoint and Swagger UI, then reorganized this README and documented the remaining verification steps. |
+| 21 Dec 2026 | OpenAI Codex | Ran a live test order with mock payment and SSE tracking, reran the local integration suite and updated both documentation files. |
