@@ -1,0 +1,40 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato Live • Dispatch lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5f0;color:#142e29;font:15px system-ui}main{max-width:1050px;margin:auto;padding:4vw}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}header{padding-bottom:22px;border-bottom:1px solid #ccd3cd}strong{font-size:21px;letter-spacing:-1px}strong span{color:#d7472e}small,label{font:12px monospace;letter-spacing:.05em;text-transform:uppercase}h1{font-size:clamp(30px,5vw,54px);letter-spacing:-.05em;margin:25px 0 5px}progress{width:100%;height:14px;accent-color:#d7472e;margin:10px 0 22px}section{display:grid;grid-template-columns:1.45fr 1fr;gap:16px}article,aside{border-radius:20px;padding:22px;background:white}article{background:#123730;color:white}svg{width:100%;margin:14px 0}circle{transition:cx 1s,cy 1s}aside div{padding:12px 0;border-bottom:1px solid #eee}b{font-size:22px}footer{line-height:1.6;margin-top:16px;color:#526761}#state{border-radius:25px;background:#dfebe1;padding:7px 11px}i{font-style:normal;color:#ff996c}button{border:1px solid #b5c8c2;background:white;color:inherit;padding:8px 14px;border-radius:20px;cursor:pointer}
+@media(max-width:650px){section{grid-template-columns:1fr}main{padding:18px}article,aside{padding:16px}}
+</style>
+<main><header><strong><span>●</span> Tomato Live</strong><small id="state">Waiting</small><button id="pause">Pause view</button></header>
+<h1 id="count">Waiting for orders</h1><div class="row"><span id="clock">Local simulation</span><span id="requests"></span></div><progress id="bar" max="1" value="0"></progress>
+<section><article><div class="row"><small>Rider positions</small><span id="fleet"></span></div>
+<svg viewBox="0 0 400 280" aria-label="Relative simulated rider positions around the restaurant">
+<defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M0 40V0H40" stroke="#376057" fill="none"/></pattern></defs>
+<rect width="400" height="280" fill="url(#grid)"/><g id="points"></g><path d="M200 130l10 10-10 10-10-10Z" fill="#fff"/></svg>
+<div class="row"><span>◆ Restaurant</span><span style="color:#88dfbf">● Idle</span><i>● Assigned</i></div></article>
+<aside id="metrics"></aside></section>
+<footer>Local test traffic · Positions update with rider pings. Pending includes open offers. The last sampled tracking ETA uses distance and speed. Simulated trips take two seconds.</footer></main>
+<script>
+const el=id=>document.getElementById(id),set=(id,val)=>el(id).textContent=val;
+let paused=false,last=-1,changed=Date.now();
+el('pause').onclick=()=>{paused=!paused;set('pause',paused?'Resume view':'Pause view');if(paused)set('state','Paused')};
+async function tick(){
+ try{
+ if(paused)return;
+ const d=await (await fetch('/snapshot')).json();
+ if(paused||!d.target)return;
+ if(d.seconds!==last){last=d.seconds;changed=Date.now()}
+ set('state',d.complete?'Complete':Date.now()-changed>6000?'Stale':'Running');
+ set('count',d.delivered+' / '+d.target+' delivered');set('clock',d.seconds+' s elapsed');set('requests',d.requests+' HTTP responses');
+ el('bar').max=d.target;el('bar').value=d.delivered;set('fleet',d.riders.length+' riders');
+ let group=el('points');
+ while(group.children.length>d.riders.length)group.lastChild.remove();
+ d.riders.forEach((r,i)=>{
+ const p=group.children[i]||group.appendChild(document.createElementNS('http://www.w3.org/2000/svg','circle'));
+ p.setAttribute('cx',200+(r.lng-79.08)*13000);p.setAttribute('cy',140-(r.lat-21.14)*13000);p.setAttribute('r',r.load?5:3.5);p.setAttribute('fill',r.load?'#ff996c':'#88dfbf');
+ });
+ el('metrics').replaceChildren();
+ for(const [k,v] of Object.entries({'Pending':d.pending,'Active trips':d.active,'Peak per rider':d.peak,'Duplicate accepts':d.duplicates,'HTTP p95':d.p95_ms+' ms','Last SSE ETA':d.sample.eta==null?'—':d.sample.eta+' s','Sample rider':d.sample.rider||'—'})){
+ const row=document.createElement('div');row.className='row';row.append(k);row.appendChild(document.createElement('b')).textContent=v;el('metrics').append(row)}
+ }catch{set('state','Disconnected')}finally{setTimeout(tick,500)}
+}tick()
+</script></html>
