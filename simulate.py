@@ -1,18 +1,29 @@
 """Run against a fresh, isolated evaluation database only."""
 
-import asyncio, os, time, uuid, hmac, json, random, argparse
-import httpx
+import argparse
+import asyncio
+import hmac
+import json
+import os
+import random
+import time
+import uuid
 from collections import Counter
+
+import httpx
 
 
 def signed(event, secret, offset=0):
     raw = json.dumps(event).encode()
     t = str(int(time.time()) + offset)
     mac = hmac.digest(secret.encode(), t.encode() + b"." + raw, "sha256").hex()
-    return dict(
-        content=raw,
-        headers={"Content-Type": "application/json", "X-Signature": f"t={t},v1={mac}"},
-    )
+    return {
+        "content": raw,
+        "headers": {
+            "Content-Type": "application/json",
+            "X-Signature": f"t={t},v1={mac}",
+        },
+    }
 
 
 def auth(a):
@@ -20,14 +31,19 @@ def auth(a):
 
 
 def payment(o):
-    return dict(
-        id=uuid.uuid4().hex,
-        type="payment.succeeded",
-        data=dict(order_id=o["id"], amount=o["total"]),
-    )
+    return {
+        "id": uuid.uuid4().hex,
+        "type": "payment.succeeded",
+        "data": {"order_id": o["id"], "amount": o["total"]},
+    }
 
 
-async def run(url, n):
+async def run(url, n, secret=None):
+    if not 1 <= n <= 500:
+        raise ValueError("Choose 1 to 500 orders")
+    secret = secret or os.environ["WEBHOOK_SECRET"]
+    rng = random.Random(2026)
+
     start = time.monotonic()
     async with httpx.AsyncClient(
         trust_env=False,
@@ -43,13 +59,17 @@ async def run(url, n):
             res.raise_for_status()
             return res.json()
 
-        near = dict(lat=21.14, lng=79.08)
+        near = {"lat": 21.14, "lng": 79.08}
         seed = await request(
             "POST",
             "eval/actors",
-            json=dict(
-                riders=100, restaurants=1, customers=1, near=near, rider_capacity=2
-            ),
+            json={
+                "riders": 100,
+                "restaurants": 1,
+                "customers": 1,
+                "near": near,
+                "rider_capacity": 2,
+            },
         )
         riders = seed["riders"]
         shop = seed["restaurants"][0]
@@ -68,10 +88,10 @@ async def run(url, n):
                             "POST",
                             f"riders/{r['id']}/location",
                             r,
-                            json=dict(
-                                lat=21.14 + random.uniform(-0.01, 0.01),
-                                lng=79.08 + random.uniform(-0.01, 0.01),
-                            ),
+                            json={
+                                "lat": 21.14 + rng.uniform(-0.01, 0.01),
+                                "lng": 79.08 + rng.uniform(-0.01, 0.01),
+                            },
                         )
                         for r in riders
                     )
@@ -89,13 +109,13 @@ async def run(url, n):
                 "POST",
                 "orders",
                 user,
-                json=dict(restaurant_id=shop["id"], total=250),
+                json={"restaurant_id": shop["id"], "total": 250},
                 headers={"Idempotency-Key": uuid.uuid4().hex},
             )
             await request(
                 "POST",
                 "payments/webhook",
-                **signed(payment(o), os.environ["WEBHOOK_SECRET"]),
+                **signed(payment(o), secret),
             )
             await status(o["id"], "ACCEPTED", shop)
             await status(o["id"], "READY", shop)
@@ -122,15 +142,16 @@ async def run(url, n):
 
             await asyncio.gather(*(deliver(f) for f in offers))
 
-        mover = asyncio.create_task(pings())
-        ids = set(await asyncio.gather(*(create() for _ in range(n))))
-        while len(done) < n:
-            if time.monotonic() - start > 120:
-                raise TimeoutError(len(done))
-            await asyncio.gather(*(handle(r) for r in riders))
-            await asyncio.sleep(0.2)
-        stop.set()
-        await mover
+        async with asyncio.TaskGroup() as group:
+            group.create_task(pings())
+            # Send the entire burst before accepting so reservations are exercised.
+            ids = set(await asyncio.gather(*(create() for _ in range(n))))
+            while len(done) < n:
+                if time.monotonic() - start > 120:
+                    raise TimeoutError(len(done))
+                await asyncio.gather(*(handle(r) for r in riders))
+                await asyncio.sleep(0.2)
+            stop.set()
         assert ids == done == set(assigned) and len(ids) == n
         print(
             f"{len(done)} delivered | 100 riders | max active {max(peak.values())} | no duplicate assignments observed | {time.monotonic()-start:.2f}s"

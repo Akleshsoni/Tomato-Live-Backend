@@ -1,14 +1,42 @@
-import asyncio, os, json, hmac, re, jwt, time
+import asyncio
+import hmac
+import os
+import re
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Annotated, Literal
-from fastapi import FastAPI, Header, Request, Depends
-from fastapi.security import HTTPBearer
+
+import jwt
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.security import HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
-from pydantic import BaseModel, Field, ConfigDict
-from store import sql, one, uid, now, actor, order, write, accept, ping, worker, fail
-from support import snapshot, answer, delay
+
+import demo
+import schemas
+from limits import limit
+from store import (
+    accept,
+    actor,
+    fail,
+    now,
+    one,
+    order,
+    ping,
+    pool,
+    record,
+    rider_route,
+    sql,
+    uid,
+    worker,
+    worker_state,
+    write,
+)
+from support import answer, delay
+from tracking import listeners, notify, notify_rider, stream
 
 key = os.environ["JWT_SECRET"]
 if len(key) < 32:
@@ -24,12 +52,27 @@ async def lifespan(app):
     try:
         yield
     finally:
+        for run in list(demo.runs):
+            run.cancel()
+        await asyncio.gather(*demo.runs, return_exceptions=True)
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
 
 
-app = FastAPI(title="Tomato Live", version="1.0", lifespan=lifespan)
+app = FastAPI(
+    title="Tomato Live",
+    version="1.1",
+    responses={
+        422: {"model": schemas.ErrorResponse, "description": "Validation error"},
+        "default": {
+            "model": schemas.ErrorResponse,
+            "description": "Request rejected. See error.code and error.message.",
+        },
+    },
+    lifespan=lifespan,
+    description="Create evaluation actors, authorize with the matching role, then follow one order from signed payment to delivery. [Interactive demo](/) · [Setup and test accounts](https://github.com/Akleshsoni/Tomato-Live-Backend#api-walkthrough)",
+)
 
 
 def error(code, msg):
@@ -38,7 +81,10 @@ def error(code, msg):
 
 @app.exception_handler(HTTPException)
 async def http_error(req, e):
-    return error(e.status_code, e.detail)
+    res = error(e.status_code, e.detail)
+    if e.headers:
+        res.headers.update(e.headers)
+    return res
 
 
 @app.exception_handler(RequestValidationError)
@@ -52,27 +98,44 @@ async def unexpected(req, e):
     return error(500, "Internal server error")
 
 
-@app.get("/", include_in_schema=False)
+WEB = Path(__file__).parent / "web"
+app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 async def home():
-    return RedirectResponse("/docs")
+    return FileResponse(
+        WEB / "index.html",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        },
+    )
 
 
 @app.get("/health")
 async def health():
-    return {"ok": one("SELECT 1")[0] == 1}
+    if now() - worker_state["last_pass"] > 10:
+        fail(503, "Dispatch worker unavailable")
+    one("SELECT 1 FROM jobs LIMIT 1")
+    return {"ok": True}
 
 
 def token(i, role):
     return jwt.encode(
-        dict(sub=i, role=role, exp=int(now()) + 86400), key, algorithm="HS256"
+        {"sub": i, "role": role, "exp": int(now()) + 86400}, key, algorithm="HS256"
     )
 
 
-async def auth(credentials=Depends(HTTPBearer(auto_error=False))):
+bearer = Depends(HTTPBearer(auto_error=False))
+
+
+async def auth(credentials=bearer):
     if not credentials:
         fail(401, "Bearer token required")
     try:
-        return jwt.decode(
+        user = jwt.decode(
             credentials.credentials,
             key,
             algorithms=["HS256"],
@@ -80,6 +143,12 @@ async def auth(credentials=Depends(HTTPBearer(auto_error=False))):
         )
     except jwt.InvalidTokenError:
         fail(401, "Invalid or expired token")
+    if user["role"] != "admin":
+        current = actor(user["sub"])
+        role = "customer" if user["role"] == "observer" else user["role"]
+        if not current or current["role"] != role:
+            fail(401, "Actor unavailable. Request fresh test credentials.")
+    return user
 
 
 User = Annotated[dict, Depends(auth)]
@@ -91,6 +160,8 @@ def require(u, role, i=None):
 
 
 def access(o, u):
+    if u["role"] == "observer" and u["sub"] == o["customer_id"]:
+        return
     if u["role"] != "admin":
         require(u, "customer", o["customer_id"])
 
@@ -121,6 +192,19 @@ Count = Annotated[int, Field(ge=0, le=500, strict=True)]
 
 
 class Seed(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "riders": 2,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 21.14, "lng": 79.08},
+                    "rider_capacity": 2,
+                }
+            ]
+        }
+    )
     riders: Count
     restaurants: Count
     customers: Count
@@ -128,10 +212,20 @@ class Seed(BaseModel):
     rider_capacity: int = Field(default=2, ge=1, le=10, strict=True)
 
 
-@app.post("/api/eval/actors")
-async def seed(b: Seed):
+@app.post(
+    "/api/eval/actors",
+    summary="Create test actors and issue bearer tokens",
+    response_model=schemas.Actors,
+    tags=["Evaluation"],
+)
+async def seed(b: Seed, request: Request):
     if os.getenv("ENABLE_EVAL", "").lower() not in ("1", "true"):
         fail(404, "Disabled")
+    limit("actors", request.client.host if request.client else "local", 40, 1)
+    return create_actors(b)
+
+
+def create_actors(b, run=None):
     result = {}
     with write():
         for role in ("rider", "restaurant", "customer"):
@@ -142,7 +236,9 @@ async def seed(b: Seed):
                     "INSERT INTO actors(id,role,capacity,lat,lng) VALUES(?,?,?,?,?)",
                     (i, role, b.rider_capacity, b.near.lat, b.near.lng),
                 )
-                entry = dict(id=i, token=token(i, role))
+                if run:
+                    sql("INSERT INTO demo_actors VALUES(?,?)", (i, run))
+                entry = {"id": i, "token": token(i, role)}
                 if role == "rider":
                     entry["capacity"] = b.rider_capacity
                     ping(i, b.near.lat, b.near.lng)
@@ -157,20 +253,38 @@ class Item(BaseModel):
 
 
 class Create(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "restaurant_id": "REPLACE_WITH_RESTAURANT_ID",
+                    "total": 250,
+                    "delivery_location": {"lat": 21.15, "lng": 79.10},
+                }
+            ]
+        },
+    )
     restaurant_id: str
     total: int | None = Field(default=None, gt=0, le=100000000, strict=True)
     items: list[Item] = Field(default_factory=list, max_length=100)
     delivery_location: Point | None = None
 
 
-@app.post("/api/orders", status_code=201)
+@app.post(
+    "/api/orders",
+    summary="Place an order with an idempotency key",
+    response_model=schemas.Order,
+    tags=["Orders"],
+    status_code=201,
+)
 async def create(
     b: Create,
     u: User,
     idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
 ):
     require(u, "customer")
+    limit("create", u["sub"], 500, 30)
     if not idempotency_key.strip():
         fail(422, "Empty key")
     total = sum(x.quantity * x.price for x in b.items) if b.items else b.total
@@ -188,7 +302,11 @@ async def create(
                 fail(409, "Key reused for different request")
             return view(old)
         shop = actor(b.restaurant_id)
-        if not shop or shop["role"] != "restaurant":
+        if (
+            not shop
+            or shop["role"] != "restaurant"
+            or pool(b.restaurant_id) != pool(u["sub"])
+        ):
             fail(404, "Unknown restaurant")
         i = uid()
         sql(
@@ -204,10 +322,16 @@ async def create(
                 now(),
             ),
         )
+        record(i, "PLACED")
         return view(order(i))
 
 
-@app.get("/api/orders/{id}")
+@app.get(
+    "/api/orders/{id}",
+    summary="Read an order",
+    response_model=schemas.Order,
+    tags=["Orders"],
+)
 async def get(id: str, u: User):
     o = order(id)
     if u["role"] in ("restaurant", "rider"):
@@ -228,8 +352,14 @@ class Event(BaseModel):
     data: EventData
 
 
-@app.post("/api/payments/webhook")
+@app.post(
+    "/api/payments/webhook",
+    summary="Verify a signed payment event",
+    response_model=schemas.Order,
+    tags=["Payments"],
+)
 async def payment(request: Request, b: Event, x_signature: Annotated[str, Header()]):
+    """Sign timestamp, a dot and the unmodified body bytes with HMAC-SHA256. Use X-Signature in the format t=UNIX_SECONDS,v1=HEX. Replays return HTTP 409."""
     match = re.fullmatch(r"t=(\d{1,12}),\s*v1=([a-f0-9]{64})", x_signature)
     if not match or abs(now() - int(match[1])) > 300:
         fail(401, "Invalid timestamp")
@@ -250,6 +380,7 @@ async def payment(request: Request, b: Event, x_signature: Annotated[str, Header
             fail(422, "Amount mismatch")
         sql("INSERT INTO payments VALUES(?,?)", (b.id, o["id"]))
         sql("UPDATE orders SET paid=1,updated=? WHERE id=?", (now(), o["id"]))
+        record(o["id"], "PAID")
         return view(order(o["id"]))
 
 
@@ -265,7 +396,12 @@ steps = {
 }
 
 
-@app.post("/api/orders/{id}/status")
+@app.post(
+    "/api/orders/{id}/status",
+    summary="Advance or cancel an order",
+    response_model=schemas.Order,
+    tags=["Orders"],
+)
 async def change(id: str, b: Change, u: User):
     with write():
         o = order(id)
@@ -297,21 +433,35 @@ async def change(id: str, b: Change, u: User):
             if s == "READY":
                 sql("INSERT INTO jobs VALUES(?,?)", (id, now()))
         sql("UPDATE orders SET status=?,updated=? WHERE id=?", (s, now(), id))
-        return view(order(id))
+        record(id, s)
+    if not o["rider_id"] or s in ("DELIVERED", "CANCELLED"):
+        notify(id)
+    if o["rider_id"]:
+        notify_rider(o["rider_id"])
+    return view(order(id))
 
 
-@app.post("/api/riders/{id}/location")
+@app.post(
+    "/api/riders/{id}/location",
+    summary="Record rider GPS coordinates",
+    response_model=dict[str, bool],
+    tags=["Riders"],
+)
 async def location(id: str, b: Point, u: User):
     require(u, "rider", id)
+    limit("location", id, 1, 10)
     with write():
-        if actor(id)["last_ping"] > now() - 0.1:
-            fail(429, "Maximum ten pings per second")
         ping(id, b.lat, b.lng)
-        sql("UPDATE actors SET last_ping=seen WHERE id=?", (id,))
+    notify_rider(id)
     return {"online": True}
 
 
-@app.get("/api/riders/{id}/offers")
+@app.get(
+    "/api/riders/{id}/offers",
+    summary="List outstanding offers",
+    response_model=schemas.Offers,
+    tags=["Riders"],
+)
 async def offers(id: str, u: User):
     require(u, "rider", id)
     return {
@@ -325,54 +475,99 @@ async def offers(id: str, u: User):
     }
 
 
-@app.post("/api/riders/{id}/offers/{offerId}/accept")
+@app.post(
+    "/api/riders/{id}/offers/{offerId}/accept",
+    summary="Claim an offer before expiry",
+    response_model=schemas.Order,
+    tags=["Riders"],
+)
 async def take(id: str, offerId: str, u: User):
     require(u, "rider", id)
-    return view(accept(id, offerId))
+    assigned = accept(id, offerId)
+    notify_rider(id)
+    return view(assigned)
+
+
+@app.get(
+    "/api/riders/{id}/route",
+    summary="Inspect the rider's active delivery route",
+    response_model=schemas.Plan,
+    tags=["Riders"],
+)
+async def route(id: str, u: User):
+    """Active pickup groups and ordered drop-offs for the signed-in rider."""
+    require(u, "rider", id)
+    return rider_route(id)
+
+
+@app.get(
+    "/api/orders/{id}/timeline",
+    summary="Read committed order milestones",
+    response_model=schemas.Timeline,
+    tags=["Orders"],
+)
+async def timeline(id: str, u: User):
+    """Committed order milestones. Does not include tokens, GPS or other orders."""
+    access(order(id), u)
+    return {
+        "events": [
+            dict(row)
+            for row in sql(
+                "SELECT event,at,detail FROM history WHERE order_id=? ORDER BY seq",
+                (id,),
+            )
+        ]
+    }
 
 
 @app.get(
     "/api/orders/{id}/track",
+    tags=["Orders"],
     responses={200: {"content": {"text/event-stream": {}}}},
     response_class=StreamingResponse,
 )
 async def track(id: str, u: User):
+    """Stream the current order as SSE. Each data frame has id, status, rider_id, location and eta_seconds. Use a streaming client such as curl -N."""
     access(order(id), u)
 
-    async def stream():
-        last = None
-        while now() < u["exp"]:
-            data = snapshot(order(id))
-            payload = json.dumps(data)
-            if payload != last:
-                yield "data: " + payload + "\n\n"
-                last = payload
-            elif int(now()) % 15 == 0:
-                yield ": alive\n\n"
-            if data["status"] in ("DELIVERED", "CANCELLED"):
-                break
-            await asyncio.sleep(0.5)
-
     return StreamingResponse(
-        stream(),
+        stream(id, u["exp"]),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
 class Ask(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"order_id": "REPLACE_WITH_ORDER_ID", "question": "Where is my order?"}
+            ]
+        }
+    )
     order_id: str
     question: str = Field(min_length=1, max_length=500)
 
 
-@app.post("/api/support/ask")
+@app.post(
+    "/api/support/ask",
+    summary="Check order location or delay",
+    response_model=schemas.SupportReply,
+    tags=["Support"],
+)
 async def ask(b: Ask, u: User):
     o = order(b.order_id)
     access(o, u)
+    limit("support", u["sub"], 20, 2)
     return answer(o, b.question)
 
 
-@app.get("/api/ops/delays")
+@app.get(
+    "/api/ops/delays",
+    summary="Review delay signals",
+    response_model=list[schemas.Delay],
+    tags=["Operations"],
+)
 async def ops(u: User):
     require(u, "admin")
     return [
@@ -381,3 +576,77 @@ async def ops(u: User):
             "SELECT * FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY created LIMIT 500"
         )
     ]
+
+
+@app.get(
+    "/api/ops/metrics",
+    summary="Inspect dispatch counters",
+    response_model=schemas.Metrics,
+    tags=["Operations"],
+)
+async def metrics(u: User):
+    """Database counters plus per-process worker and SSE statistics."""
+    require(u, "admin")
+    t = now()
+    return {
+        "orders": {
+            row[0]: row[1]
+            for row in sql("SELECT status,count(*) FROM orders GROUP BY status")
+        },
+        "online_riders": one(
+            "SELECT count(*) FROM actors WHERE role='rider' AND seen>?", t - 60
+        )[0],
+        "due_jobs": one("SELECT count(*) FROM jobs WHERE due<=?", t)[0],
+        "open_offers": one(
+            "SELECT count(*) FROM offers WHERE state='open' AND expires>?", t
+        )[0],
+        "batched_routes": one("SELECT count(distinct route_id) FROM stops")[0],
+        "surge_offers": one(
+            "SELECT count(*) FROM history WHERE event='OFFERED' AND detail='SURGE'"
+        )[0],
+        "streams": sum(map(len, listeners.values())),
+        "worker_failures": worker_state["failures"],
+        "worker_lag_seconds": round(t - worker_state["last_pass"], 3),
+    }
+
+
+@app.post(
+    "/api/demo/start",
+    summary="Start an isolated two-order demo",
+    response_model=schemas.Demo,
+    tags=["Evaluation"],
+    status_code=201,
+)
+async def start_demo(request: Request):
+    """Run two synthetic orders. Returned observer access is read-only for five minutes."""
+    if os.getenv("ENABLE_EVAL", "").lower() not in ("1", "true"):
+        fail(404, "Disabled")
+    limit("demo", request.client.host if request.client else "local", 5, 1 / 15)
+    if len(demo.runs) >= 12:
+        fail(429, "Demo busy. Try again in 20 seconds.")
+    demo.purge_old_runs()
+    actors = create_actors(
+        Seed(
+            riders=1,
+            restaurants=1,
+            customers=1,
+            near=demo.point(demo.SHOP),
+            rider_capacity=2,
+        ),
+        run=uid(),
+    )
+    ids = await demo.start(app, actors, secret.decode())
+    access_token = jwt.encode(
+        {
+            "sub": actors["customers"][0]["id"],
+            "role": "observer",
+            "exp": int(now()) + 300,
+        },
+        key,
+        algorithm="HS256",
+    )
+    return JSONResponse(
+        {"orders": ids, "token": access_token},
+        status_code=201,
+        headers={"Cache-Control": "no-store"},
+    )

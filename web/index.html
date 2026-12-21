@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tomato Live · Dispatch console</title>
+    <meta
+      name="description"
+      content="Follow two test orders from a signed mock payment to a shared delivery route. Inspect rider assignment and live ETA changes in FastAPI."
+    />
+    <link rel="icon" href="/assets/tomato.svg" />
+    <link rel="stylesheet" href="/assets/style.css" />
+    <script src="/assets/app.js" defer></script>
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
+      <defs>
+        <symbol id="ext" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12" /></symbol>
+        <symbol id="shop" viewBox="0 0 24 24">
+          <path
+            d="M4 11v10h16V11M5 3h14l3 6a3.3 3.3 0 0 1-6.6 0 3.4 3.4 0 0 1-6.8 0A3.3 3.3 0 0 1 2 9zM9 21v-6h6v6"
+          />
+        </symbol>
+        <symbol id="pin" viewBox="0 0 24 24">
+          <path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0Z" />
+          <circle cx="12" cy="10" r="2.6" />
+        </symbol>
+        <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8z" fill="currentColor" /></symbol>
+        <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l4-9 4 18 3-9h4" /></symbol>
+        <symbol id="chat" viewBox="0 0 24 24">
+          <path d="M5 18a9 9 0 1 1 5 3l-7 1zM8 10h8m-8 4h5" />
+        </symbol>
+        <symbol id="tick" viewBox="0 0 24 24"><path d="m5 12 5 5L20 6" /></symbol>
+        <symbol id="cycle" viewBox="0 0 32 32">
+          <circle cx="6" cy="23" r="4" />
+          <circle cx="26" cy="23" r="4" />
+          <path d="M6 23h13l5-9M26 23 21 8h-4M7 18h8l2 5M4 13h9v5H4zM23 12h4" />
+        </symbol>
+      </defs>
+    </svg>
+    <header>
+      <div class="wrap nav">
+        <a class="brand" href="/"
+          ><img src="/assets/tomato.svg" width="37" height="37" alt="" />Tomato <span>Live</span></a
+        >
+        <nav>
+          <a class="active" href="/">Dispatch</a
+          ><a href="/docs" target="_blank" rel="noopener"
+            >API docs <svg><use href="#ext" /></svg></a
+          ><a href="https://github.com/Akleshsoni/Tomato-Live-Backend" target="_blank" rel="noopener"
+            >GitHub <svg><use href="#ext" /></svg
+          ></a>
+        </nav>
+        <a class="health" href="/health" target="_blank" rel="noopener"
+          ><i></i><span id="health">Checking API</span></a
+        >
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="intro">
+        <div>
+          <h1>Dispatch console</h1>
+          <p>Follow two test orders from one kitchen to two doorsteps.</p>
+        </div>
+        <button id="run" class="primary">
+          <svg><use href="#play" /></svg><span>Run live demo</span>
+        </button>
+      </section>
+      <div id="error" role="alert" hidden></div>
+      <div class="layout">
+        <section class="panel visual" aria-label="Delivery map">
+          <div id="map">
+            <svg
+              class="city"
+              viewBox="0 0 820 408"
+              preserveAspectRatio="xMidYMid meet"
+              role="img"
+              aria-label="Illustrative route from a rider to Saffron Kitchen and then two customers in Nagpur"
+            >
+              <defs>
+                <pattern id="streets" width="107" height="85" patternUnits="userSpaceOnUse">
+                  <rect width="107" height="85" fill="#efeee7" />
+                  <path
+                    fill="none"
+                    stroke="#fff"
+                    stroke-width="5"
+                    d="M0 0H107V85H0ZM54 0V85M0 45H54M54 29H107"
+                  />
+                  <path
+                    fill="none"
+                    stroke="#e5e3da"
+                    stroke-width="9"
+                    d="M10 13h32M10 26h15M65 14h19M67 43h28M67 55h28M10 58h32M10 70h27"
+                  />
+                </pattern>
+                <pattern id="tilted" href="#streets" patternTransform="rotate(30) scale(.85)" />
+                <pattern id="trees" width="19" height="22" patternUnits="userSpaceOnUse">
+                  <circle cx="6" cy="8" r="3" fill="#a6cfac" />
+                  <circle cx="15" cy="19" r="2.5" fill="#b2d7b6" />
+                </pattern>
+                <path
+                  id="roads"
+                  d="M-10 75H167L328 236V440M-10 302H164L343 123H469L603 -11 M205 -10V420 M-20 225H364L445 144H587L702 29H880M284 450V-5M365 -20V92L445 174H586L749 333H860M-10 163H206M713 -5V214L674 255V430M-50 382H410l92-92H767l85 85M445 174H409L358 225M516 140L482 174M585 140L619 106H869M144 -10V163M576 421V295L459 178M400 420V305L446 259V174"
+                />
+                <path id="path" d="M99 302H164L205 261V225H358L409 174H482L516 140H585L619 106H710" />
+              </defs>
+              <rect x="-500" y="-450" width="1820" height="1308" fill="url(#streets)" />
+              <path
+                fill="url(#tilted)"
+                d="M-10 80 0 -10H366V95L330 130 270 183 165 76Z M362 225 453 135 754 441H-10V389H290V225Z M680 250 830 85V340H746Z"
+              />
+              <path
+                fill="#cde5ca"
+                d="M38 89H129V144H39Z M367 6H487L525 41 454 111H389L370 91Z M487 186H580L653 258H558Z M690 301H762L820 363V413H689Z M222 328H276V378H222Z"
+              />
+              <path
+                fill="url(#trees)"
+                d="M40 92H128V142H40Z M371 8H485L522 41 453 106H391L374 91Z M492 189H578L648 254H557Z M692 303H762L820 365V410H692Z"
+              />
+              <path
+                fill="#b5dce8"
+                d="M-5 141Q35 120 66 151T137 160Q161 175 142 198T76 243Q40 252 28 281L-5 270Z"
+              />
+              <path
+                d="M-20 449Q98 368 228 396T492 355T714 344Q807 339 860 268"
+                stroke="#b8deea"
+                stroke-width="23"
+                fill="none"
+              />
+              <g fill="none" stroke-linejoin="round">
+                <use href="#roads" stroke="#e0dfd6" stroke-width="13" />
+                <use href="#roads" stroke="#fff" stroke-width="10" />
+              </g>
+              <g class="district">
+                <text x="183" y="61">GOREWADA</text>
+                <text x="360" y="314">CIVIL LINES</text>
+                <text x="705" y="230">SADAR</text>
+                <text x="46" y="205" fill="#508fa7">LAKE</text>
+              </g>
+              <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+                <use href="#path" stroke="white" stroke-width="12" />
+                <use href="#path" stroke="#eb4834" stroke-width="6.5" />
+                <use href="#path" stroke="#fff" opacity=".8" stroke-dasharray="1 17" stroke-width="2" />
+                <path id="travelled" d="M99 302" stroke="#263b39" stroke-width="6" />
+              </g>
+              <g class="pin">
+                <g transform="translate(284 225)">
+                  <circle r="19" />
+                  <svg x="-10" y="-10" width="20" height="20"><use href="#shop" /></svg>
+                </g>
+                <g transform="translate(516 140)">
+                  <circle r="17" />
+                  <text y="6">1</text>
+                </g>
+                <g transform="translate(710 106)">
+                  <circle r="17" />
+                  <text y="6">2</text>
+                </g>
+              </g>
+              <g class="maplabel">
+                <text x="284" y="189">Saffron Kitchen</text>
+                <text x="516" y="108">Civil Lines</text>
+                <text x="710" y="74">Sadar</text>
+              </g>
+              <g id="rider" transform="translate(99 302)">
+                <circle r="33" fill="#1a3e36" opacity=".12" />
+                <circle r="24" fill="#193b34" stroke="white" stroke-width="3" />
+                <svg x="-16" y="-17" width="32" height="32"><use href="#cycle" /></svg>
+              </g>
+            </svg>
+            <span class="mapstate"><i></i><span id="state">Route preview</span></span>
+            <div class="zoom">
+              <button id="plus" aria-label="Zoom in">+</button
+              ><button id="minus" aria-label="Zoom out">−</button>
+            </div>
+            <span class="mapnote">Nagpur · Illustrative map</span>
+          </div>
+          <div class="mapfoot">
+            <div>
+              <span class="bike"
+                ><svg viewBox="0 0 32 32"><use href="#cycle" /></svg
+              ></span>
+              <div>
+                <b id="riderName">Demo rider</b><small id="riderStatus">Waiting for dispatch</small>
+              </div>
+            </div>
+            <div class="meta"><small>Capacity</small><b id="capacity">2 orders</b></div>
+            <div class="meta"><small>Next drop</small><b id="eta">—</b></div>
+          </div>
+        </section>
+        <section class="panel details">
+          <div class="sectionhead">
+            <h2>Route plan</h2>
+            <span class="tag" id="batch">2 orders</span>
+          </div>
+          <ol id="stops">
+            <li>
+              <span class="stop"
+                ><svg><use href="#shop" /></svg
+              ></span>
+              <div>
+                <small>Pickup</small>
+                <h3>Saffron Kitchen</h3>
+                <p id="pickup">Two orders, one pickup</p>
+              </div>
+            </li>
+            <li>
+              <span class="stop">1</span>
+              <div>
+                <small>Drop 01</small>
+                <h3>Civil Lines</h3>
+                <p id="drop0">Order A · ₹189</p>
+              </div>
+            </li>
+            <li>
+              <span class="stop">2</span>
+              <div>
+                <small>Drop 02</small>
+                <h3>Sadar</h3>
+                <p id="drop1">Order B · ₹251</p>
+              </div>
+            </li>
+          </ol>
+          <div class="hint">
+            <svg><use href="#pulse" /></svg
+            ><span id="hint"
+              >A 20-second simulation using real API calls and accelerated GPS pings.</span
+            >
+          </div>
+        </section>
+        <section class="panel events">
+          <div class="sectionhead">
+            <h2>Order events</h2>
+            <div class="tabs" role="group" aria-label="View events">
+              <button aria-pressed="true" data-tab="0">Order A</button
+              ><button aria-pressed="false" data-tab="1">Order B</button>
+            </div>
+          </div>
+          <div id="log"><p>Start the demo to see payment, dispatch and delivery events.</p></div>
+        </section>
+        <section class="panel support">
+          <div class="sectionhead">
+            <h2>Order support</h2>
+            <svg><use href="#chat" /></svg>
+          </div>
+          <p id="answer" aria-live="polite">
+            Ask about order A during the demo. Answers use the current order record.
+          </p>
+          <div class="chips">
+            <button disabled>Where is my order?</button><button disabled>Why is it late?</button>
+          </div>
+        </section>
+      </div>
+      <footer>
+        <span>Tomato Live · Aklesh Soni</span
+        ><a
+          href="https://github.com/Akleshsoni/Tomato-Live-Backend/blob/main/ARCHITECTURE.md"
+          target="_blank"
+          rel="noopener"
+          >Architecture <svg><use href="#ext" /></svg
+        ></a>
+      </footer>
+    </main>
+  </body>
+</html>

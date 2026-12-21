@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://tomato-live-backend.onrender.com">Live API</a> ·
+  <strong><a href="https://tomato-live-backend.onrender.com">Open live demo</a> ·
   <a href="https://tomato-live-backend.onrender.com/docs">Swagger UI</a> ·
   <a href="https://tomato-live-backend.onrender.com/health">Health check</a> ·
   <a href="ARCHITECTURE.md">Architecture</a></strong>
@@ -33,11 +33,19 @@
   <a href="#ai-usage-log">AI usage</a>
 </p>
 
+[![Tomato Live console showing a two-order route and actual API events during a local demo](docs/dispatch.jpg)](https://tomato-live-backend.onrender.com/)
+
 ## Project overview
 
 When a restaurant marks an order ready, Tomato Live finds the nearest rider with room for another delivery. The rider has 30 seconds to accept. Once assigned, the customer can follow the rider's location and estimated arrival through a live event stream.
 
 The API and dispatch worker run in one FastAPI process. SQLite stores orders, payment events, offers and queued jobs. An R-tree index narrows the rider search before the worker calculates distances.
+
+### Try the dispatch console
+
+Open [the console](https://tomato-live-backend.onrender.com/) and select **Run live demo**. Two synthetic orders from the same kitchen go through signed payments, the queue and real offer acceptance. Switch between Order A and Order B and ask where the second order is. The second ETA accounts for the first stop until delivery.
+
+The illustrated map uses accelerated GPS pings to finish in about 20 seconds. A demo has its own rider pool and a short-lived, read-only viewer token. It requires `ENABLE_EVAL=true`. No login or personal location is needed.
 
 ## Dispatch pipeline
 
@@ -65,7 +73,9 @@ flowchart TD
 | M6 · Payments | HMAC-SHA256 verification over the raw request body, timestamp checks, amount validation and replay protection. |
 | M7 · Support | An offline Naive Bayes classifier identifies tracking and delay questions. Two tools read order facts and classify delay signals. |
 | G1 and G2 · Testing | HTTP integration tests and a simulator with 100 moving riders and 200 orders by default. |
-| Bonus | Search radius expands from 5 km to 10 km at 20 due jobs. Rider location updates are limited to 10 per second. |
+| Bonus · Route batching | Two compatible orders share a pickup and ordered drop-offs. The planner checks the detour and adjusts the second ETA. |
+| Bonus · Surge | Search expands from 5 to 10 km when the restaurant has at least 10 ready orders awaiting assignment or an order waits 15 seconds. |
+| Bonus · Rate limits | Bounded token buckets on location, order creation, support and evaluation endpoints. HTTP 429 includes a retry delay for bucket exhaustion. |
 
 ## Live order check
 
@@ -83,15 +93,19 @@ On 21 December 2026, one test order went from `PLACED` to `DELIVERED` on [Render
 
 ## Benchmark results
 
-| Local simulation | Result |
+| Local burst · 21 December 2026 | Result |
 | --- | ---: |
-| Orders delivered | 300 |
-| Moving riders | 100 |
-| Elapsed time | 11.11 s |
-| Maximum observed active orders per rider | 2 |
-| Duplicate assignments observed | 0 |
+| Orders delivered / riders | 300 / 100 |
+| Elapsed time | 14.97 s |
+| Duplicate assignments / capacity violations | 0 / 0 |
+| Peak active orders per rider | 2 |
+| Two-stop routes recorded | 71 |
+| Ready to first offer · median / p95 | 0.042 s / 4.135 s |
+| Ready to acceptance · p95 | 7.323 s |
 
-This run used one restaurant, one customer and a simulated two-second delivery trip. The figures describe a local run only. The organizer's simulator and sustained daily traffic have yet to be evaluated.
+[Raw results](docs/benchmark.json) · [Reproduce the test](benchmark.py)
+
+This local run used one restaurant, one customer, co-located destinations and two-second simulated trips. The client sent the entire order burst before accepting offers. With 200 available slots, some of the 300 orders had to wait for capacity. The audit replayed committed assignments and deliveries, checked foreign keys and confirmed an empty queue. Results vary by machine. The organizer's simulator and sustained daily traffic have yet to be evaluated.
 
 ## Run the project
 
@@ -132,7 +146,7 @@ uvicorn main:app --workers 1
 
 </details>
 
-Open [local Swagger UI](http://localhost:8000/docs) or inspect the [OpenAPI schema](http://localhost:8000/openapi.json). The root path redirects to Swagger UI.
+Open [local Swagger UI](http://localhost:8000/docs) or inspect the [OpenAPI schema](http://localhost:8000/openapi.json). The [local console](http://localhost:8000/) runs on the same service.
 
 ### Configuration
 
@@ -233,6 +247,15 @@ The owner or admin can call `POST /api/support/ask` with either “Where is my o
 
 Admins can review the 500 oldest open orders and their delay signals at `GET /api/ops/delays`. API errors follow the format `{"error":{"code":409,"message":"..."}}`.
 
+### 5. Inspect a decision
+
+| Request | Access | Result |
+| --- | --- | --- |
+| `GET /api/riders/{id}/route` | Matching rider | Active pickup groups, ordered delivery stops and batch status |
+| `GET /api/orders/{id}/timeline` | Owner, admin or scoped demo viewer | Committed milestones in sequence, with Unix timestamps and dispatch policy |
+| `GET /api/ops/metrics` | Admin | Queue depth, open offers, order counts, worker lag, stream count, surge offers and batch totals |
+| `POST /api/demo/start` | Evaluation mode | Starts a fixed scenario and returns two synthetic order IDs and an observer token that expires after five minutes |
+
 ## Verification
 
 Run [the integration suite](test_api.py) against temporary databases and isolated HTTP servers.
@@ -241,7 +264,13 @@ Run [the integration suite](test_api.py) against temporary databases and isolate
 python -m unittest -v
 ```
 
-The tests cover concurrent order creation, forged and replayed webhooks, access control, late acceptance, competing requests for one offer, live ETA changes and stale rider data.
+The 13 tests include concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions and a process restart with a pending offer.
+
+Run the benchmark below to start a temporary local server, issue 300 orders, then verify the committed history and database integrity. It uses temporary credentials and removes its own test database on exit.
+
+```bash
+python benchmark.py
+```
 
 For a simulation, run a fresh local server and set the same `WEBHOOK_SECRET` in a second terminal. The simulator reads the shell environment directly. Choose one command per run.
 
@@ -264,7 +293,7 @@ docker build -t tomato .
 docker run --env-file .env -p 8000:8000 -v tomato-data:/data tomato
 ```
 
-Use [health](https://tomato-live-backend.onrender.com/health) for a basic database check and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Restart recovery, continuous uptime and hosted load performance remain unverified.
+Use [health](https://tomato-live-backend.onrender.com/health) to check the database and dispatch worker and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Local restart tests retain the database file. Hosted persistence, continuous uptime and hosted load performance remain unverified.
 
 > [!IMPORTANT]
 > The free Render instance can sleep and its local SQLite data can disappear on restart or redeployment. For continuous evaluation through 31 January 2027, use one always-on replica with a persistent volume mounted at `/data`, writable by UID 10001. Keep HTTPS and streaming enabled, disable proxy buffering and use the host-provided `PORT`.
@@ -277,12 +306,17 @@ Use [health](https://tomato-live-backend.onrender.com/health) for a basic databa
 | [main.py](main.py) | API routes, JWT roles, payments and streaming |
 | [store.py](store.py) | SQLite schema, spatial queries, job queue and offer acceptance |
 | [support.py](support.py) | ETA calculation, intent classification and delay signals |
+| [routes.py](routes.py) | Two-stop planning and distance calculations |
+| [tracking.py](tracking.py) | Bounded SSE subscriber queues, keepalives and stale-location handling |
+| [demo.py](demo.py) | Isolated scenario using the same HTTP handlers as the API |
+| [limits.py](limits.py) | Token buckets and retry headers |
+| [schemas.py](schemas.py) | OpenAPI response contracts |
 | [Dockerfile](Dockerfile) | Single-process container configuration |
 
 ## Current limitations and future scope
 
 - ETA uses straight-line distance and a fixed speed. Road routing and traffic data would improve arrival estimates.
-- Dispatch supports multiple active orders per rider. Route optimization for paired deliveries remains future work.
+- The planner pairs at most two ready orders with the same pickup. Their stop order is advisory. Cross-restaurant optimization remains future work.
 - SQLite serializes writes. A multi-instance deployment would need coordinated locking and shared event delivery.
 - Support answers two order-related intents. The classifier uses recorded signals and cannot establish an unobserved cause such as traffic.
 - The evaluation API accepts mock prices. A commercial deployment would need server-side pricing and refund handling.
@@ -294,3 +328,6 @@ Use [health](https://tomato-live-backend.onrender.com/health) for a basic databa
 | 21 Dec 2026 | OpenAI Codex | Generated the initial implementation, tests, simulator, Docker configuration and documentation from the competition brief. Ran local integration tests and a simulated workload. |
 | 21 Dec 2026 | OpenAI Codex | Checked the deployed health endpoint and Swagger UI, then reorganized this README and documented the remaining verification steps. |
 | 21 Dec 2026 | OpenAI Codex | Ran a live test order with mock payment and SSE tracking, reran the local integration suite and updated both documentation files. |
+| 21 Dec 2026 | OpenAI Codex | Added two-stop planning, restaurant-level surge rules, rate limits, event-driven tracking, a live test console, operational views and response schemas. Expanded the tests and ran browser checks and the database-backed benchmark. |
+
+The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).

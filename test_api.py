@@ -1,6 +1,19 @@
-import os, unittest, asyncio, json, tempfile, secrets, subprocess, sys, socket, sqlite3
+import asyncio
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
 import httpx
-from simulate import signed, payment, auth
+import jwt
+
+from simulate import auth, payment, signed
 
 
 class Contract(unittest.IsolatedAsyncioTestCase):
@@ -19,7 +32,20 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             ENABLE_EVAL="true",
             DB_PATH=path,
         )
-        proc = subprocess.Popen(
+        self.env, self.port = env, port
+        self.c = httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}/api/", trust_env=False, timeout=10
+        )
+        self.addAsyncCleanup(self.c.aclose)
+        await self.start_server()
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(self.db.close)
+        await self.seed()
+
+    async def start_server(self):
+        port, env = self.port, self.env
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
             [
                 sys.executable,
                 "-m",
@@ -34,10 +60,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup(proc.wait)
         self.addCleanup(proc.terminate)
-        self.c = httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port}/api/", trust_env=False
-        )
-        self.addAsyncCleanup(self.c.aclose)
+        self.proc = proc
         for _ in range(100):
             try:
                 res = await self.c.get("../docs")
@@ -45,18 +68,20 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 break
             except httpx.ConnectError:
                 await asyncio.sleep(0.05)
-        self.db = sqlite3.connect(path, isolation_level=None)
-        self.addCleanup(self.db.close)
+        else:
+            self.fail("Server did not start")
+
+    async def seed(self):
         data = (
             await self.c.post(
                 "eval/actors",
-                json=dict(
-                    riders=2,
-                    customers=2,
-                    restaurants=1,
-                    rider_capacity=1,
-                    near=dict(lat=20, lng=79),
-                ),
+                json={
+                    "riders": 2,
+                    "customers": 2,
+                    "restaurants": 1,
+                    "rider_capacity": 1,
+                    "near": {"lat": 20, "lng": 79},
+                },
             )
         ).json()
         self.a, self.b = data["riders"]
@@ -65,23 +90,27 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         await self.c.post(
             "riders/" + self.b["id"] + "/location",
             headers=auth(self.b),
-            json=dict(lat=20.01, lng=79),
+            json={"lat": 20.01, "lng": 79},
         )
 
-    async def create(self, k="one", total=100):
+    async def create(self, k="one", total=100, destination=None):
         return await self.c.post(
             "orders",
             headers={**auth(self.user), "Idempotency-Key": k},
-            json=dict(restaurant_id=self.shop["id"], total=total),
+            json={
+                "restaurant_id": self.shop["id"],
+                "total": total,
+                "delivery_location": destination,
+            },
         )
 
     async def change(self, i, s):
         return await self.c.post(
-            f"orders/{i}/status", headers=auth(self.shop), json=dict(status=s)
+            f"orders/{i}/status", headers=auth(self.shop), json={"status": s}
         )
 
-    async def ready(self, k="one"):
-        o = (await self.create(k)).json()
+    async def ready(self, k="one", destination=None):
+        o = (await self.create(k, destination=destination)).json()
         await self.c.post("payments/webhook", **signed(payment(o), self.secret))
         for s in ["ACCEPTED", "READY"]:
             self.assertEqual((await self.change(o["id"], s)).status_code, 200)
@@ -147,7 +176,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             await self.c.post(
                 "riders/" + self.a["id"] + "/location",
                 headers=auth(self.a),
-                json=dict(lat=20.005, lng=79),
+                json={"lat": 20.005, "lng": 79},
             )
             second = await read()
             self.assertGreater(second["eta_seconds"], first["eta_seconds"])
@@ -175,10 +204,280 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 await self.c.post(
                     "support/ask",
                     headers=auth(self.user),
-                    json=dict(order_id=i, question=question),
+                    json={"order_id": i, "question": question},
                 )
             ).json()
             self.assertEqual(
                 (res["intent"], res["status"], res["delay_reason"], res["location"]),
                 (intent, "READY", "STALE_LOCATION", None),
             )
+
+    def admin(self):
+        return {
+            "Authorization": "Bearer "
+            + jwt.encode(
+                {"sub": "admin", "role": "admin", "exp": int(time.time() + 60)},
+                self.env["JWT_SECRET"],
+                algorithm="HS256",
+            )
+        }
+
+    async def test_competing_orders_reserve_only_available_slots(self):
+        ids = await asyncio.gather(*(self.ready(str(n)) for n in range(8)))
+        paths = await asyncio.gather(self.offer(self.a), self.offer(self.b))
+        # Wait until every queued order has had at least one dispatch pass.
+        for _ in range(100):
+            if not self.db.execute(
+                "SELECT 1 FROM jobs WHERE due<=?", (time.time(),)
+            ).fetchone():
+                break
+            await asyncio.sleep(0.03)
+        open_count = self.db.execute(
+            "SELECT count(*) FROM offers WHERE state='open'"
+        ).fetchone()[0]
+        self.assertEqual(open_count, 2)
+        res = await asyncio.gather(
+            *(
+                self.c.post(path, headers=auth(r))
+                for path, r in zip(paths, [self.a, self.b])
+            )
+        )
+        self.assertEqual(len({x.json()["id"] for x in res}), 2)
+        self.assertTrue(all(x.json()["id"] in ids for x in res))
+        await self.change(res[0].json()["id"], "CANCELLED")
+        next_offer = await self.offer(self.a)
+        self.assertNotEqual(paths[0], next_offer)
+
+    async def test_restart_mid_offer(self):
+        i = await self.ready()
+        path = await self.offer(self.a)
+        self.proc.terminate()
+        await asyncio.to_thread(self.proc.wait, 5)
+        await self.start_server()
+        self.assertEqual((await self.create()).json()["id"], i)
+        self.assertEqual(await self.offer(self.a), path)
+        self.assertEqual(
+            (await self.c.post(path, headers=auth(self.a))).status_code, 200
+        )
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+
+    async def test_batch_sort_and_remove_cancelled_drop(self):
+        self.db.execute("UPDATE actors SET capacity=2 WHERE id=?", (self.a["id"],))
+        second = await self.ready("far", {"lat": 20.02, "lng": 79})
+        first = await self.ready("near", {"lat": 20.01, "lng": 79})
+        for _ in range(2):
+            path = await self.offer(self.a)
+            self.assertEqual(
+                (await self.c.post(path, headers=auth(self.a))).status_code, 200
+            )
+        route = "riders/" + self.a["id"] + "/route"
+        self.assertEqual(
+            (await self.c.get(route, headers=auth(self.b))).status_code, 403
+        )
+        routes = (await self.c.get(route, headers=auth(self.a))).json()["routes"]
+        self.assertEqual(len(routes), 1)
+        self.assertTrue(routes[0]["batched"])
+        self.assertEqual([x["order_id"] for x in routes[0]["stops"]], [first, second])
+
+        async def info():
+            return (
+                await self.c.post(
+                    "support/ask",
+                    headers=auth(self.user),
+                    json={"order_id": second, "question": "Where is my order?"},
+                )
+            ).json()
+
+        before = await info()
+        self.assertEqual(before["stops_before"], 1)
+        self.assertNotIn(first, json.dumps(before))
+        self.assertEqual((await self.change(first, "CANCELLED")).status_code, 200)
+        after = await info()
+        self.assertEqual(after["stops_before"], 0)
+        self.assertAlmostEqual(
+            before["eta_seconds"] - after["eta_seconds"], 30, delta=1
+        )
+        events = (
+            await self.c.get("orders/" + first + "/timeline", headers=auth(self.user))
+        ).json()["events"]
+        self.assertEqual(
+            [x["event"] for x in events],
+            [
+                "PLACED",
+                "PAID",
+                "ACCEPTED",
+                "READY",
+                "OFFERED",
+                "ASSIGNED",
+                "BATCHED",
+                "CANCELLED",
+            ],
+        )
+
+    async def test_private_views_and_location_limits(self):
+        i = await self.ready()
+        for endpoint in [
+            f"orders/{i}/timeline",
+            f"orders/{i}/track",
+            "ops/metrics",
+            "ops/delays",
+        ]:
+            async with self.c.stream("GET", endpoint, headers=auth(self.other)) as res:
+                self.assertEqual(res.status_code, 403)
+        metrics = (await self.c.get("ops/metrics", headers=self.admin())).json()
+        self.assertEqual(metrics["online_riders"], 2)
+        self.assertEqual(metrics["orders"]["READY"], 1)
+        ping = f"riders/{self.a['id']}/location"
+        pings = await asyncio.gather(
+            *(
+                self.c.post(ping, headers=auth(self.a), json={"lat": 20, "lng": 79})
+                for _ in range(6)
+            )
+        )
+        self.assertIn(429, [p.status_code for p in pings])
+        for p in pings:
+            if p.status_code == 429:
+                self.assertEqual(p.headers["Retry-After"], "1")
+        self.assertEqual(
+            (
+                await self.c.post(
+                    ping, headers=auth(self.a), json={"lat": 100, "lng": 0}
+                )
+            ).status_code,
+            422,
+        )
+
+    async def test_surge_widens_radius_and_excludes_stale_rider(self):
+        self.db.execute(
+            "UPDATE actors SET seen=unixepoch()-61 WHERE id=?", (self.a["id"],)
+        )
+        await asyncio.sleep(0.12)
+        await self.c.post(
+            "riders/" + self.b["id"] + "/location",
+            headers=auth(self.b),
+            json={"lat": 20.06, "lng": 79},
+        )
+        await self.ready("outside")
+        await asyncio.sleep(0.2)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM offers").fetchone()[0], 0
+        )
+        await asyncio.gather(*(self.ready(str(n)) for n in range(9)))
+        await self.offer(self.b)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT detail FROM history WHERE event='OFFERED'"
+            ).fetchone()[0],
+            "SURGE",
+        )
+
+    async def test_concurrent_payment_and_invalid_amount(self):
+        o = (await self.create()).json()
+        event = payment(o)
+        event["data"]["amount"] += 1
+        self.assertEqual(
+            (
+                await self.c.post("payments/webhook", **signed(event, self.secret))
+            ).status_code,
+            422,
+        )
+        responses = await asyncio.gather(
+            *(
+                self.c.post("payments/webhook", **signed(payment(o), self.secret))
+                for _ in range(8)
+            )
+        )
+        self.assertEqual(sorted(r.status_code for r in responses), [200] + [409] * 7)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 1
+        )
+
+    async def test_cancel_closes_reservation(self):
+        i = await self.ready()
+        path = await self.offer(self.a)
+        await self.change(i, "CANCELLED")
+        self.assertEqual(
+            (await self.c.post(path, headers=auth(self.a))).status_code, 409
+        )
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+
+    async def test_demo_isolation_and_observer_permissions(self):
+        home = await self.c.get("../")
+        self.assertIn("Run live demo", home.text)
+        self.assertEqual((await self.c.head("../")).status_code, 200)
+        run = (await self.c.post("demo/start")).json()
+        i = run["orders"][0]
+        headers = {"Authorization": "Bearer " + run["token"]}
+        self.assertEqual(
+            (await self.c.get("orders/" + i, headers=headers)).status_code, 200
+        )
+        self.assertEqual(
+            (await self.c.get("orders/" + i, headers=auth(self.user))).status_code, 403
+        )
+        self.assertEqual(
+            (
+                await self.c.post(
+                    "orders/" + i + "/status",
+                    headers=headers,
+                    json={"status": "CANCELLED"},
+                )
+            ).status_code,
+            403,
+        )
+        normal = await self.ready()
+        self.assertEqual(
+            (await self.c.get("orders/" + normal, headers=headers)).status_code, 403
+        )
+        for _ in range(50):
+            if self.db.execute("SELECT count(*) FROM stops").fetchone()[0] == 2:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM stops").fetchone()[0], 2)
+        plan = self.db.execute(
+            "SELECT rider_id FROM orders WHERE id=?", (i,)
+        ).fetchone()[0]
+        self.assertNotIn(plan, [self.a["id"], self.b["id"]])
+
+    async def test_sse_visibility_and_fast_transitions(self):
+        i = await self.ready()
+        path = await self.offer(self.a)
+        async with self.c.stream(
+            "GET", f"orders/{i}/track", headers=auth(self.user)
+        ) as response:
+            lines = response.aiter_lines()
+
+            async def read():
+                async for line in lines:
+                    if line.startswith("data: "):
+                        return json.loads(line[6:])
+
+            self.assertIsNone((await read())["rider_id"])
+            await self.c.post(path, headers=auth(self.a))
+            for state in ("PICKED_UP", "DELIVERED"):
+                await self.c.post(
+                    f"orders/{i}/status", headers=auth(self.a), json={"status": state}
+                )
+            states = [(await read())["status"] for _ in range(3)]
+            self.assertEqual(states, ["READY", "PICKED_UP", "DELIVERED"])
+        async with self.c.stream(
+            "GET", f"orders/{i}/track", headers=auth(self.user)
+        ) as response:
+            self.assertIn("DELIVERED", (await response.aread()).decode())
+
+
+class Routing(unittest.TestCase):
+    def test_reject_opposite_directions(self):
+        from routes import plan_pair
+
+        shop = {"id": "s", "lat": 0, "lng": 0}
+        orders = [
+            {
+                "id": str(n),
+                "created": 0,
+                "status": "READY",
+                "restaurant_id": "s",
+                "payload": json.dumps({"delivery_location": {"lat": n, "lng": 0}}),
+            }
+            for n in (-0.02, 0.02)
+        ]
+        self.assertIsNone(plan_pair(shop, orders, None))

@@ -1,9 +1,18 @@
 """Single event-loop process. Never await inside a write transaction."""
 
-import os, sqlite3, time, math, secrets, asyncio, logging
+import asyncio
+import logging
+import math
+import os
+import secrets
+import sqlite3
+import time
 from contextlib import contextmanager
+
 from dotenv import load_dotenv
 from fastapi import HTTPException
+
+from routes import destination, km, plan_pair
 
 load_dotenv()
 db = sqlite3.connect(os.getenv("DB_PATH", "tomato.db"), isolation_level=None)
@@ -44,7 +53,7 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS actors(
  seq INTEGER PRIMARY KEY,id TEXT UNIQUE,role TEXT,capacity INTEGER,
- lat REAL,lng REAL,seen REAL DEFAULT 0,last_ping REAL DEFAULT 0);
+ lat REAL,lng REAL,seen REAL DEFAULT 0);
 CREATE VIRTUAL TABLE IF NOT EXISTS geo USING rtree(seq,south,north,west,east);
 CREATE TABLE IF NOT EXISTS orders(
  id TEXT PRIMARY KEY, customer_id TEXT REFERENCES actors(id),restaurant_id TEXT REFERENCES actors(id),
@@ -59,6 +68,18 @@ CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,order_id TEXT REFERENCES o
 CREATE UNIQUE INDEX IF NOT EXISTS exclusive_offer ON offers(order_id) WHERE state IN ('open','accepted');
 CREATE INDEX IF NOT EXISTS reservations ON offers(rider_id,state,expires);
 CREATE INDEX IF NOT EXISTS attempts ON offers(order_id,expires);
+CREATE INDEX IF NOT EXISTS by_shop ON orders(restaurant_id,status,rider_id);
+CREATE TABLE IF NOT EXISTS stops(
+ order_id TEXT PRIMARY KEY REFERENCES orders(id), route_id TEXT NOT NULL,
+ position INTEGER CHECK(position IN (1,2)), UNIQUE(route_id,position));
+CREATE TABLE IF NOT EXISTS history(
+ seq INTEGER PRIMARY KEY,order_id TEXT REFERENCES orders(id),event TEXT NOT NULL,
+ at REAL NOT NULL, detail TEXT);
+CREATE INDEX IF NOT EXISTS order_events ON history(order_id,seq);
+CREATE INDEX IF NOT EXISTS event_counts ON history(event,at);
+CREATE TABLE IF NOT EXISTS demo_actors(
+ actor_id TEXT PRIMARY KEY REFERENCES actors(id), run TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS demo_groups ON demo_actors(run);
 """)
 
 
@@ -81,20 +102,87 @@ def ping(a, lat, lng):
     )
 
 
-def km(a, b, x, y):
-    p, q = map(math.radians, (a, x))
-    h = (
-        math.sin((p - q) / 2) ** 2
-        + math.cos(p) * math.cos(q) * math.sin(math.radians(b - y) / 2) ** 2
-    )
-    return 12742 * math.asin(math.sqrt(min(1, h)))
-
-
 def load(r):
     return one(
         "SELECT count(*) FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",
         r,
     )[0]
+
+
+def record(i, event, detail=None):
+    # History is committed in the same write as the state change. Never log tokens or GPS.
+    sql(
+        "INSERT INTO history(order_id,event,at,detail) VALUES(?,?,?,?)",
+        (i, event, now(), detail),
+    )
+
+
+def active(r):
+    return sql(
+        "SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP') ORDER BY created,id",
+        (r,),
+    ).fetchall()
+
+
+def make_pair(r, shop):
+    orders = active(r)
+    if len(orders) != 2 or any(
+        one("SELECT 1 FROM stops WHERE order_id=?", o["id"]) for o in orders
+    ):
+        return
+    pair = plan_pair(actor(shop), orders, actor)
+    if pair:
+        route = uid()
+        for pos, i in enumerate(pair, 1):
+            sql("INSERT INTO stops VALUES(?,?,?)", (i, route, pos))
+            record(i, "BATCHED", f"Stop {pos} of 2")
+
+
+def stop(i):
+    return one("SELECT * FROM stops WHERE order_id=?", i)
+
+
+def first_drop(i):
+    return one(
+        """SELECT o.* FROM stops a JOIN stops b ON a.route_id=b.route_id
+    JOIN orders o ON o.id=b.order_id WHERE a.order_id=? AND a.position=2
+    AND b.position=1 AND o.status IN ('READY','PICKED_UP')""",
+        i,
+    )
+
+
+def rider_route(r):
+    groups = {}
+    for o in active(r):
+        st = stop(o["id"])
+        route = st["route_id"] if st else o["id"]
+        shop = actor(o["restaurant_id"])
+        group = groups.setdefault(
+            route,
+            {
+                "route_id": route,
+                "restaurant_id": shop["id"],
+                "pickup": {"lat": shop["lat"], "lng": shop["lng"]},
+                "stops": [],
+            },
+        )
+        group["stops"].append(
+            {
+                "order_id": o["id"],
+                "position": st["position"] if st else 1,
+                "status": o["status"],
+                "destination": destination(o, actor),
+            }
+        )
+    for group in groups.values():
+        group["stops"].sort(key=lambda s: s["position"])
+        group["batched"] = len(group["stops"]) == 2
+    return {"routes": list(groups.values())}
+
+
+def pool(i):
+    row = one("SELECT run FROM demo_actors WHERE actor_id=?", i)
+    return row["run"] if row else None
 
 
 def nearest(o, t, radius):
@@ -107,10 +195,21 @@ def nearest(o, t, radius):
     rows = sql(
         """SELECT a.* FROM geo g JOIN actors a ON a.seq=g.seq
  WHERE g.south<=? AND g.north>=? AND g.west<=? AND g.east>=? AND a.seen>?
+ AND (SELECT run FROM demo_actors WHERE actor_id=a.id) IS ?
  AND NOT EXISTS(SELECT 1 FROM offers f WHERE f.order_id=? AND f.rider_id=a.id AND f.expires>?)
  AND a.capacity > (SELECT count(*) FROM orders WHERE rider_id=a.id AND status IN ('READY','PICKED_UP'))
  + (SELECT count(*) FROM offers WHERE rider_id=a.id AND state='open' AND expires>?)""",
-        (x + dx, x - dx, y + dy, y - dy, t - 60, o["id"], t - 30, t),
+        (
+            x + dx,
+            x - dx,
+            y + dy,
+            y - dy,
+            t - 60,
+            pool(o["restaurant_id"]),
+            o["id"],
+            t - 30,
+            t,
+        ),
     )
     best = None
     for r in rows:
@@ -118,6 +217,20 @@ def nearest(o, t, radius):
         if d <= radius and (best is None or d < best[0]):
             best = (d, r["id"])
     return best and best[1]
+
+
+def dispatch_policy(o, t):
+    # Per-restaurant demand. Include all waiting orders, even if retry clocks differ.
+    waiting = one(
+        """SELECT COUNT(*) FROM (SELECT 1 FROM orders WHERE restaurant_id=?
+          AND status='READY' AND rider_id IS NULL LIMIT 10)""",
+        o["restaurant_id"],
+    )[0]
+    if waiting >= 10:
+        return 10, "SURGE"
+    if t - o["updated"] >= 15:
+        return 10, "WAITING"
+    return 5, "NORMAL"
 
 
 def dispatch():
@@ -128,21 +241,26 @@ def dispatch():
             return False
         i = job[0]
         o = order(i)
-        sql(
+        expired = sql(
             "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",
             (i, t),
         )
+        if expired.rowcount:
+            record(i, "OFFER_EXPIRED")
         if o["status"] != "READY" or o["rider_id"]:
             sql("DELETE FROM jobs WHERE order_id=?", (i,))
             return True
-        # Under backlog widen the search, still taking the nearest eligible rider.
-        surge = one("SELECT 1 FROM jobs WHERE due<=? LIMIT 1 OFFSET 19", t)
-        rider = nearest(o, t, 10 if surge else 5)
+        radius, policy = dispatch_policy(o, t)
+        rider = nearest(o, t, radius)
         due = now() + (30 if rider else 1)
         if rider:
+            record(i, "OFFERED", policy)
             sql("INSERT INTO offers VALUES(?,?,?,?,'open')", (uid(), i, rider, due))
         sql("UPDATE jobs SET due=? WHERE order_id=?", (due, i))
     return True
+
+
+worker_state = {"last_pass": 0.0, "failures": 0}
 
 
 async def worker():
@@ -151,9 +269,11 @@ async def worker():
             for _ in range(8):
                 if not dispatch():
                     break
+            worker_state["last_pass"] = now()
             await asyncio.sleep(0.05)
         except Exception:
-            logging.exception("Dispatch failed, retrying")
+            worker_state["failures"] += 1
+            logging.getLogger(__name__).exception("Dispatch failed, retrying")
             await asyncio.sleep(1)
 
 
@@ -176,4 +296,7 @@ def accept(r, f):
             fail(409, "Order unavailable")
         sql("UPDATE offers SET state='accepted' WHERE id=?", (f,))
         sql("DELETE FROM jobs WHERE order_id=?", (i,))
-        return order(i)
+        record(i, "ASSIGNED")
+        assigned = order(i)
+        make_pair(r, assigned["restaurant_id"])
+        return assigned
