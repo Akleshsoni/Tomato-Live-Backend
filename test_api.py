@@ -902,6 +902,204 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.status_code, 401)
             self.assertEqual(res.json()["error"]["code"], 401)
 
+    async def test_public_race_matches_database(self):
+        response = await self.c.post("demo/race")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        run = response.json()
+        self.assertTrue(run["same_order"])
+        self.assertEqual(
+            (
+                run["unpaid_status"],
+                run["invalid_signature_status"],
+                run["replay_status"],
+            ),
+            (409, 401, 409),
+        )
+        path = await self.offer({"id": run["rider_id"], "token": run["token"]})
+
+        async def result():
+            return (await self.c.get("demo/race/result", headers=auth(run))).json()
+
+        before = await result()
+        self.assertTrue(before["queued"])
+        self.assertEqual(before["assignments"], 0)
+        answers = await asyncio.gather(
+            *(self.c.post(path, headers=auth(run)) for _ in range(20))
+        )
+        self.assertEqual(sorted(r.status_code for r in answers), [200] + [409] * 19)
+        self.assertEqual(len({r.headers["x-request-id"] for r in answers}), 20)
+        self.assertEqual(
+            await result(),
+            {
+                "order_id": run["order_id"],
+                "assignments": 1,
+                "accepted_offers": 1,
+                "payments": 1,
+                "claimed": True,
+                "queued": False,
+            },
+        )
+
+    async def test_race_probe_scope_expiry_and_throttle(self):
+        run = (await self.c.post("demo/race")).json()
+        rider = run["rider_id"]
+        for path in (
+            f"riders/{rider}/route",
+            f"riders/{self.a['id']}/offers",
+            "orders/" + run["order_id"],
+        ):
+            self.assertEqual(
+                (await self.c.get(path, headers=auth(run))).status_code, 403
+            )
+        ping = await self.c.post(
+            f"riders/{rider}/location", headers=auth(run), json={"lat": 10, "lng": 40}
+        )
+        self.assertEqual(ping.status_code, 403)
+        self.assertEqual(
+            (await self.c.get("demo/race/result", headers=auth(self.user))).status_code,
+            403,
+        )
+        self.db.execute("UPDATE actors SET seen=unixepoch()-3601 WHERE id=?", (rider,))
+        for expected in (201, 201, 429):
+            self.assertEqual((await self.c.post("demo/race")).status_code, expected)
+        self.assertEqual(
+            (await self.c.get("demo/race/result", headers=auth(run))).status_code, 401
+        )
+        self.assertEqual(
+            (
+                await self.c.get(f"riders/{self.a['id']}/offers", headers=auth(self.a))
+            ).status_code,
+            200,
+        )
+
+    async def test_sqlite_rejects_unsafe_assignment_writes(self):
+        first = await self.ready()
+        await self.assign_first(first)
+        next_order = await self.ready("second")
+        unpaid = (await self.create("third")).json()["id"]
+        for i, r, reason in [
+            (first, self.b, "invalid assignment"),
+            (unpaid, self.b, "invalid assignment"),
+            (next_order, self.user, "invalid assignment"),
+            (next_order, self.a, "capacity exceeded"),
+        ]:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, reason):
+                self.db.execute("UPDATE orders SET rider_id=? WHERE id=?", (r["id"], i))
+        await self.offer(self.b)
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT rider_id FROM orders WHERE id=?", (next_order,)
+            ).fetchone()[0]
+        )
+
+    async def frame(self, lines):
+        key = await anext(lines)
+        self.assertTrue(key.startswith("id: "))
+        data = await anext(lines)
+        self.assertTrue(data.startswith("data: "))
+        self.assertEqual(await anext(lines), "")
+        return key[4:], json.loads(data[6:])
+
+    async def test_resume_after_disconnect_and_process_restart(self):
+        o = (await self.create()).json()
+        i = o["id"]
+        path = f"orders/{i}/track"
+        async with self.c.stream(
+            "GET", path + "?resume=true", headers=auth(self.user)
+        ) as r:
+            cursor, start = await self.frame(r.aiter_lines())
+            self.assertEqual([e["event"] for e in start["milestones"]], ["PLACED"])
+        await self.c.post("payments/webhook", **signed(payment(o), self.secret))
+        await self.change(i, "ACCEPTED")
+        await self.change(i, "READY")
+        await self.assign_first(i)
+        await self.pickup(i, self.a)
+        await self.c.post(
+            f"orders/{i}/status", headers=auth(self.a), json={"status": "DELIVERED"}
+        )
+        self.proc.terminate()
+        await asyncio.to_thread(self.proc.wait, 5)
+        await self.start_server()
+        for expected in (
+            [
+                "PAID",
+                "ACCEPTED",
+                "READY",
+                "OFFERED",
+                "ASSIGNED",
+                "PICKED_UP",
+                "DELIVERED",
+            ],
+            [],
+        ):
+            r = await self.c.get(
+                path, headers={**auth(self.user), "Last-Event-ID": cursor}
+            )
+            cursor, live = await self.frame(r.aiter_lines())
+            self.assertEqual(live["status"], "DELIVERED")
+            self.assertIsNone(live["location"])
+            self.assertFalse(live["truncated"])
+            self.assertEqual([e["event"] for e in live["milestones"]], expected)
+
+    async def test_resume_rejects_foreign_or_invalid_positions(self):
+        i = (await self.create()).json()["id"]
+        other = (await self.create("second")).json()["id"]
+        for user, cursor, code in [
+            (self.user, other + ".1", 422),
+            (self.user, i + ".oops", 422),
+            (self.user, i + ".99999", 409),
+            (self.other, i + ".99999", 403),
+        ]:
+            r = await self.c.get(
+                f"orders/{i}/track", headers={**auth(user), "Last-Event-ID": cursor}
+            )
+            self.assertEqual(r.status_code, code)
+
+    async def test_resume_truncation_has_full_timeline(self):
+        i = (await self.create()).json()["id"]
+        self.db.executemany(
+            "INSERT INTO history(order_id,event,at) VALUES(?,?,?)",
+            [(i, "OFFERED", time.time()) for _ in range(35)],
+        )
+        await self.change(i, "CANCELLED")
+        r = await self.c.get(f"orders/{i}/track?resume=true", headers=auth(self.user))
+        _, live = await self.frame(r.aiter_lines())
+        self.assertTrue(live["truncated"])
+        self.assertEqual(len(live["milestones"]), 32)
+        timeline = (
+            await self.c.get(f"orders/{i}/timeline", headers=auth(self.user))
+        ).json()["events"]
+        self.assertEqual(len(timeline), 37)
+        self.assertEqual(live["milestones"], timeline[-32:])
+
+    async def test_payment_and_gps_cursor_behavior(self):
+        o = (await self.create()).json()
+        i = o["id"]
+        path = f"orders/{i}/track?resume=true"
+        async with self.c.stream("GET", path, headers=auth(self.user)) as r:
+            lines = r.aiter_lines()
+            start, _ = await self.frame(lines)
+            await self.c.post("payments/webhook", **signed(payment(o), self.secret))
+            paid, live = await self.frame(lines)
+            self.assertNotEqual(start, paid)
+            self.assertEqual([e["event"] for e in live["milestones"]], ["PAID"])
+        await self.change(i, "ACCEPTED")
+        await self.change(i, "READY")
+        await self.assign_first(i)
+        async with self.c.stream("GET", path, headers=auth(self.user)) as r:
+            lines = r.aiter_lines()
+            cursor, old = await self.frame(lines)
+            await self.c.post(
+                "riders/" + self.a["id"] + "/location",
+                headers=auth(self.a),
+                json={"lat": 20.002, "lng": 79},
+            )
+            moved, new = await self.frame(lines)
+            self.assertEqual(cursor, moved)
+            self.assertNotEqual(new["location"], old["location"])
+            self.assertEqual(new["milestones"], [])
+
 
 class Routing(unittest.TestCase):
     def test_reject_opposite_directions(self):

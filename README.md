@@ -43,6 +43,19 @@ When a restaurant marks an order ready, Tomato Live finds the nearest rider with
 
 The API and dispatch worker run in one FastAPI process. SQLite stores orders, payment events, offers and queued jobs. An R-tree index narrows the rider search before the worker calculates distances.
 
+### Check the assignment race in one click
+
+Open [Tomato Live](https://tomato-live-backend.onrender.com/) and select **Run race test**. The browser sends 20 concurrent accept requests for the **same rider and offer**. Compare the HTTP responses with a fresh database read. Use **Save JSON** to keep the request IDs, timings, response checks and committed counts. The download excludes the token.
+
+| Check | Expected result |
+| --- | --- |
+| Retry checkout with the same idempotency key | Same order ID |
+| Accept before payment / invalid signature / payment replay | HTTP 409 / 401 / 409 |
+| Accept one offer 20 times | One HTTP 200 and nineteen HTTP 409 responses |
+| Check committed state | One assignment, one accepted offer, one payment, no queued job |
+
+[View an example result](docs/race.jpg). This exercises duplicate requests. The [integration suite](test_api.py) separately tests contention across orders, expiry, pickup versus reassignment and direct writes that would exceed capacity.
+
 ### Try the dispatch console
 
 Open [the console](https://tomato-live-backend.onrender.com/) and select **Run live demo**. Two synthetic orders from the same kitchen go through signed payments, the queue and real offer acceptance. Switch between Order A and Order B and ask where the second order is. The second ETA accounts for the first stop until delivery.
@@ -121,32 +134,32 @@ This local run used one restaurant, one customer, co-located destinations and tw
 
 ### Paced traffic with one tracking subscription per order
 
-The [second local run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
+The [v1.4 paced run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
 
 | Local measurement | Result |
 | --- | ---: |
 | Deliveries completed / customer streams verified | 300 / 300 |
-| Total time including pacing | 114.65 s |
-| Ready to first offer · p95 | 0.050 s |
-| Ready to acceptance · p95 | 0.384 s |
+| Total time including pacing | 114.97 s |
+| Ready to first offer · p95 | 0.051 s |
+| Ready to acceptance · p95 | 0.777 s |
 | Duplicate assignments / capacity violations | 0 / 0 |
 
 [The test driver](paced.py) checks the order and rider on every stream, a non-null ETA before pickup, a pickup event and a terminal delivery with no ETA. The 300 streams are spread over the run. This measures local HTTP behavior under a specific workload. Public network latency, cold starts and the competition's workload can change the results.
 
 ### Stress test with 500 moving riders
 
-The [v1.3 stress run](docs/stress.json) completed 1,000 synthetic orders for 1,000 customers across five restaurants in **98.02 seconds** on a local server. The driver sent 20 waves of 50 orders spaced 4.8 seconds apart. It checked a separate SSE stream for each delivery and audited the committed database at the end.
+The [v1.4 stress run](docs/stress.json) completed 1,000 synthetic orders for 1,000 customers across five restaurants in **98.85 seconds** on a local server. The driver sent 20 waves of 50 orders spaced 4.8 seconds apart. It checked a separate SSE stream for each delivery and audited the committed database at the end.
 
 | Local measurement | Result |
 | --- | ---: |
 | Completed orders / verified streams | 1,000 / 1,000 |
 | Duplicate assignments / capacity violations | 0 / 0 |
 | Peak active deliveries per rider | 2 |
-| Two-stop routes | 159 |
-| READY to first offer, median / p95 | 34 ms / 55 ms |
-| READY to rider acceptance, p95 | 3.306 s |
+| Two-stop routes | 154 |
+| READY to first offer, median / p95 | 38 ms / 60 ms |
+| READY to rider acceptance, p95 | 3.075 s |
 
-The first attempt exhausted the simulator's HTTP connection pool. The revised driver gives long-lived tracking streams a separate pool and limits concurrent short requests. Polling hundreds of riders contributes to acceptance time. The earlier burst and paced figures are v1.2 baselines. These tests do not measure traffic on the shared public host.
+The first attempt exhausted the simulator's HTTP connection pool. The revised driver gives long-lived tracking streams a separate pool and limits concurrent short requests. Polling hundreds of riders contributes to acceptance time. The burst figures are a v1.2 baseline. These tests do not measure traffic on the shared public host.
 
 ## Run the project
 
@@ -285,7 +298,16 @@ The customer, restaurant, assigned rider or admin can read `GET /api/orders/{id}
 curl -N -H "Authorization: Bearer $TOKEN" "http://localhost:8000/api/orders/$ORDER_ID/track"
 ```
 
-Each SSE data line contains a JSON snapshot. Reconnect for the latest state. Browser clients can use streaming fetch with an Authorization header.
+Each SSE data line contains a JSON snapshot. Browser clients can use streaming fetch with an Authorization header. The default stream remains compatible with consumers that expect a data line first.
+
+For recovery, append `?resume=true` to the tracking URL. Save the SSE `id` after processing each complete frame. On reconnect send that ID, including the order prefix, in the `Last-Event-ID` header.
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" -H "Last-Event-ID: $LAST_ID" \
+  "http://localhost:8000/api/orders/$ORDER_ID/track"
+```
+
+The response includes a fresh snapshot and up to 32 missed `milestones` in commit order. If `truncated` is true, fetch the full `/timeline` for that order. GPS changes can share the same ID. Always render the newest coordinates. An invalid or foreign-order ID returns 422. An unknown position returns 409, so reconnect without the cursor. Recovery requires the original database and a valid viewer token.
 
 The stream reports `eta_seconds`, `distance_m` and `eta_source`. The source is `road`, `straight_line`, `mixed` for journeys using both methods, `stationary`, or `unavailable` when there is no current location. After delivery the stream sends a terminal event and closes.
 
@@ -310,6 +332,8 @@ Admins can review the 500 oldest open orders and their delay signals at `GET /ap
 | `GET /api/ops/incidents` | Admin | Up to 100 failed dispatches and 100 active deliveries without fresh GPS. No contact details or coordinates. |
 | `POST /api/ops/dispatch/{id}/retry` | Admin | After correcting an error, replay a paused dispatch once. An empty body is sufficient. |
 | `GET /api/ops/metrics` | Admin | Queue, offers, orders, streams, surge and batch counts plus per-route p95, first-offer timing and recovery diagnostics |
+| `POST /api/demo/race` | Evaluation mode | Creates an isolated synthetic order and a 90-second token for its offer test |
+| `GET /api/demo/race/result` | Test token | Reads committed counters for the order in the token |
 | `POST /api/demo/start` | Evaluation mode | Starts a fixed scenario and returns two synthetic order IDs and an observer token that expires after five minutes |
 
 ## Verification
@@ -320,11 +344,11 @@ Run [the integration suite](test_api.py) against temporary databases and isolate
 python -m unittest -v
 ```
 
-The suite includes concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions, a restart with a pending offer, multilingual support, metrics and road routing against a reference Dijkstra search.
+The suite includes concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions, a restart with a pending offer, missed events across a restart, invalid tracking cursors, the SQL assignment guard, scoped demo permissions, multilingual support, metrics and road routing against a reference Dijkstra search.
 
 One additional test, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposable, empty loopback PostgreSQL database. It restarts the app on a fresh path, checks the original order, pending offer and token, and exercises wrong-key and stale-write handling. The test leaves its checkpoint table in that test database. Never use a production database for this check.
 
-All **30 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **93.0%** across the API and worker modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
+All **37 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **94.0%** across the API and worker modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
 
 ```bash
 # Optional coverage run on Linux with TEST_PG pointing to a fresh disposable database
@@ -418,5 +442,6 @@ The test restores a local deployment. The live service needs separate storage co
 | 21 Dec 2026 | OpenAI Codex | Added offline road-time estimates, six support intents, the service health panel, adaptive queue polling, an optional recovery path and CI checks. Ran HTTP, route, browser, recovery and local burst tests. |
 | 21 Dec 2026 | OpenAI Codex | Rechecked the public order lifecycle and two-stop tracking, added the paced workload, recorded local measurements and adjusted the Docker readiness check to tolerate startup connection resets. |
 | 21 Dec 2026 | OpenAI Codex | Implemented restaurant-confirmed reassignment, isolated dispatch retries, an admin incident list, order-specific dispatch explanations, operational charts, coverage checks and the 1,000-order simulator. Tested race conditions, stale GPS, fault recovery and desktop and mobile layouts. |
+| 21 Dec 2026 | OpenAI Codex | Added the live offer race, database assignment guard, resumable tracking and seven integration tests. Checked the desktop and mobile demo, ran the test suite with a disposable PostgreSQL instance and audited local dispatch workloads. |
 
 The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).

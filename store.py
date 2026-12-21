@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS orders(
  idem TEXT, payload TEXT,total INTEGER,status TEXT, paid INTEGER DEFAULT 0,
  rider_id TEXT REFERENCES actors(id),created REAL,updated REAL,UNIQUE(customer_id,idem));
 CREATE INDEX IF NOT EXISTS active ON orders(rider_id,status);
+-- All assignment paths update an existing order. Guard the final slot in SQLite too.
+CREATE TRIGGER IF NOT EXISTS guard_assignment BEFORE UPDATE OF rider_id ON orders
+WHEN NEW.rider_id IS NOT NULL AND OLD.rider_id IS NOT NEW.rider_id
+BEGIN
+  SELECT RAISE(ABORT,'invalid assignment') WHERE OLD.rider_id IS NOT NULL
+    OR NEW.status!='READY' OR NEW.paid!=1
+    OR NOT EXISTS (SELECT 1 FROM actors WHERE id=NEW.rider_id AND role='rider');
+  SELECT RAISE(ABORT,'capacity exceeded') WHERE
+    (SELECT count(*) FROM orders WHERE rider_id=NEW.rider_id AND status IN ('READY','PICKED_UP'))
+    >= (SELECT capacity FROM actors WHERE id=NEW.rider_id);
+END;
 CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY,order_id TEXT UNIQUE REFERENCES orders(id));
 CREATE TABLE IF NOT EXISTS jobs(order_id TEXT PRIMARY KEY REFERENCES orders(id),due REAL);
 CREATE INDEX IF NOT EXISTS due ON jobs(due);
@@ -296,6 +307,12 @@ def attempt_dispatch(i, t):
     if o["status"] != "READY" or o["rider_id"]:
         sql("DELETE FROM jobs WHERE order_id=?", (i,))
         return
+    # An abandoned synthetic run must not keep creating offers after its viewer expires.
+    if t - o["created"] >= 120 and pool(o["restaurant_id"]):
+        sql("DELETE FROM jobs WHERE order_id=?", (i,))
+        sql("UPDATE orders SET status='CANCELLED', updated=? WHERE id=?", (t, i))
+        record(i, "CANCELLED", "Demo expired")
+        return True
     radius, policy = dispatch_policy(o, t)
     rider = nearest(o, t, radius)
     due = now() + (30 if rider else 1)
@@ -304,6 +321,7 @@ def attempt_dispatch(i, t):
         sql("INSERT INTO offers VALUES(?,?,?,?,'open')", (uid(), i, rider, due))
     # An empty rider pool is normal backpressure, not a worker failure.
     sql("UPDATE jobs SET due=? WHERE order_id=?", (due, i))
+    return bool(rider or expired.rowcount)
 
 
 worker_state = {"last_pass": 0.0, "failures": 0}
@@ -337,7 +355,7 @@ def dispatch(on_change):
     i = job[0]
     try:
         with write():
-            attempt_dispatch(i, now())
+            changed = attempt_dispatch(i, now())
             recovered = sql(
                 "DELETE FROM dispatch_faults WHERE order_id=?", (i,)
             ).rowcount
@@ -354,7 +372,7 @@ def dispatch(on_change):
         )
         on_change(i)
     else:
-        if recovered:
+        if recovered or changed:
             on_change(i)
     return True
 

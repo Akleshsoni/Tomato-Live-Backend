@@ -11,6 +11,7 @@
     <link rel="icon" href="/assets/tomato.svg" />
     <link rel="stylesheet" href="/assets/style.css" />
     <script src="/assets/app.js" defer></script>
+    <script src="/assets/race.js" defer></script>
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
@@ -62,9 +63,14 @@
           <h1>Dispatch console</h1>
           <p>Follow two test orders from one kitchen to two doorsteps.</p>
         </div>
-        <button id="run" class="primary">
-          <svg><use href="#play" /></svg><span>Run live demo</span>
-        </button>
+        <div class="run-actions">
+          <button class="secondary" id="raceOpen">
+            <svg><use href="#pulse" /></svg>Run race test
+          </button>
+          <button id="run" class="primary">
+            <svg><use href="#play" /></svg><span>Run live demo</span>
+          </button>
+        </div>
       </section>
       <div id="error" role="alert" hidden></div>
       <div class="layout">
@@ -316,5 +322,59 @@
         ></a>
       </footer>
     </main>
+    <dialog id="race" aria-labelledby="raceTitle">
+      <div class="race-head">
+        <div class="lab-tag">
+          <svg><use href="#pulse" /></svg> Live API check
+        </div>
+        <button type="button" id="raceClose" aria-label="Close race test">×</button>
+      </div>
+      <h2 id="raceTitle">One offer, 20 attempts</h2>
+      <p>
+        Send 20 parallel requests to accept a single test offer. Then compare the responses with the
+        committed order history.
+      </p>
+      <div id="raceMessage" role="status" aria-live="polite">Preparing the order…</div>
+      <div class="race-grid" aria-label="HTTP responses" id="raceGrid"></div>
+      <div class="race-totals">
+        <div><b id="raceOk">—</b><small>Accepted · 200</small></div>
+        <div><b id="raceConflict">—</b><small>Conflicts · 409</small></div>
+        <div><b id="raceOther">—</b><small>Other results</small></div>
+      </div>
+      <dl class="audit">
+        <div>
+          <dt>Assignments in history</dt>
+          <dd id="raceRecords">—</dd>
+        </div>
+        <div>
+          <dt>Accepted offers</dt>
+          <dd id="raceOffers">—</dd>
+        </div>
+        <div>
+          <dt>Successful payments</dt>
+          <dd id="racePayments">—</dd>
+        </div>
+        <div>
+          <dt>Checkout with the same key</dt>
+          <dd id="raceDuplicate">—</dd>
+        </div>
+        <div>
+          <dt>Acceptance before payment</dt>
+          <dd id="raceUnpaid">—</dd>
+        </div>
+        <div>
+          <dt>Invalid signature</dt>
+          <dd id="raceInvalid">—</dd>
+        </div>
+        <div>
+          <dt>Replayed payment</dt>
+          <dd id="raceReplay">—</dd>
+        </div>
+      </dl>
+      <div class="race-bottom">
+        <small id="raceOrder">Isolated test · No real charges</small>
+        <button class="secondary" id="downloadRace" disabled>Save JSON</button>
+      </div>
+    </dialog>
   </body>
 </html>

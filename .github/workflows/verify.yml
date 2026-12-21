@@ -59,4 +59,6 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8099/api/status
           curl -fsS http://127.0.0.1:8099/assets/app.js -o /dev/null
+          curl -fsS http://127.0.0.1:8099/assets/race.js -o /dev/null
           curl -fsS http://127.0.0.1:8099/openapi.json -o /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8099/api/demo/race)" = 404

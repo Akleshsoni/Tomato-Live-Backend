@@ -168,3 +168,22 @@ class Metrics(BaseModel):
     worker_failures: int
     worker_lag_seconds: float
     diagnostics: Diagnostics
+
+
+class RaceStart(BaseModel):
+    order_id: str
+    rider_id: str
+    token: str
+    same_order: bool
+    unpaid_status: int
+    invalid_signature_status: int
+    replay_status: int
+
+
+class RaceResult(BaseModel):
+    order_id: str
+    assignments: int
+    accepted_offers: int
+    payments: int
+    claimed: bool
+    queued: bool

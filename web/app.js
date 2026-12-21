@@ -46,7 +46,11 @@ const clock = (n) =>
 async function api(path, options = {}, run = null) {
   const headers = { "Content-Type": "application/json" };
   if (run) headers.Authorization = "Bearer " + run.token;
-  const response = await fetch(path, { headers, cache: "no-store", ...options });
+  const response = await fetch(path, {
+    cache: "no-store",
+    ...options,
+    headers: { ...headers, ...options.headers },
+  });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.error?.message || "Request failed (" + response.status + ")");
@@ -350,10 +354,25 @@ async function timeline(run, n) {
   }
 }
 async function watch(run, n) {
+  for (let retry = 0; ; retry++) {
+    try {
+      await follow(run, n);
+      return;
+    } catch (error) {
+      if (run.controller.signal.aborted || retry >= 3) throw error;
+      set("#state", "Reconnecting…");
+      await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** retry));
+    }
+  }
+}
+async function follow(run, n) {
   // Bearer headers stay in memory. Never put a JWT in an EventSource URL.
   const response = await api(
-    "/api/orders/" + run.orders[n] + "/track",
-    { signal: run.controller.signal },
+    "/api/orders/" + run.orders[n] + "/track?resume=true",
+    {
+      signal: run.controller.signal,
+      headers: run.cursors[n] ? { "Last-Event-ID": run.cursors[n] } : {},
+    },
     run,
   );
   let buffer = "";
@@ -365,9 +384,21 @@ async function watch(run, n) {
     const frames = buffer.split("\n\n");
     buffer = frames.pop();
     for (const frame of frames) {
-      if (!frame.startsWith("data:")) continue;
-      const data = JSON.parse(frame.slice(5)),
+      const lines = frame.split("\n");
+      const body = lines.find((line) => line.startsWith("data:"));
+      if (!body) continue;
+      const data = JSON.parse(body.slice(5)),
         previous = run.snapshots[n];
+      const cursor = lines
+        .find((line) => line.startsWith("id:"))
+        ?.slice(3)
+        .trim();
+      if (!cursor || data.truncated) await timeline(run, n);
+      else if (data.milestones?.length) {
+        run.events[n] = (run.events[n] || []).concat(data.milestones);
+        showLog();
+      }
+      run.cursors[n] = cursor;
       run.snapshots[n] = data;
       if (data.location) {
         const x = Math.round((data.location.lng - 79.06) / 0.0000375),
@@ -377,7 +408,6 @@ async function watch(run, n) {
       }
       render(run);
       if (!previous || data.status !== previous.status || data.stops_before !== previous.stops_before) {
-        await timeline(run, n);
         if ($("#monitor").open && n === 1 && data.stops_before != null) refresh();
       }
     }
@@ -398,7 +428,7 @@ $("#run").onclick = async () => {
 
   try {
     const resp = await api("/api/demo/start", { method: "POST", signal: ctl.signal });
-    const run = { ...(await resp.json()), snapshots: [], events: [], controller: ctl };
+    const run = { ...(await resp.json()), snapshots: [], events: [], cursors: [], controller: ctl };
     session = run;
     enableAsk(true);
     await Promise.all([watch(run, 0), watch(run, 1)]);

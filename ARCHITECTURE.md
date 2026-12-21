@@ -135,6 +135,8 @@ SET rider_id = ?, updated = ?
 WHERE id = ? AND status = 'READY' AND rider_id IS NULL
 ```
 
+SQLite also runs `guard_assignment` when an update changes the rider to a non-null ID. It rejects direct replacements, unpaid or non-ready orders, non-rider identities and writes that would exceed the active capacity. Releasing an assignment during a confirmed kitchen handoff remains possible. The application transaction still validates the offer, expiry and recent GPS. The trigger supplements those checks and the partial unique index.
+
 ### What happens at the 30-second deadline?
 
 ```mermaid
@@ -203,9 +205,13 @@ Pings less than 100 ms apart for the same rider receive HTTP 429. The broader se
 
 ## Live tracking
 
+With `?resume=true`, the server pairs each snapshot with the latest committed sequence for that order. Both reads happen without yielding on the single event loop. Each event ID combines the order ID and sequence. Authorization runs before cursor validation. A reconnect with `Last-Event-ID` reads events after the cursor through the snapshot sequence, including payment and assignment changes that can leave the order status unchanged.
+
+The newest 32 milestones go into the frame in chronological order. A longer gap sets `truncated` and the client can rebuild its list from the timeline. Location updates carry the latest coordinates without appending GPS history. The browser retries a dropped connection three times, keeping credentials in memory. The restart test disconnects at placement and reconnects after delivery against the same database. Data lost with an ephemeral disk cannot be reconstructed from an event ID.
+
 The order owner, an admin or the demo's scoped observer can subscribe to `GET /api/orders/{id}/track`. The stream sends an initial snapshot. After a committed change, the producer pushes a new snapshot into each subscriber's queue. A slow client retains the latest 16 snapshots. At capacity, a new event displaces the oldest queued snapshot.
 
-The stream checks for stale GPS even if pings stop. Idle streams send a keepalive comment at least every 15 seconds. Reconnecting returns current state. The durable timeline is available separately. Terminal status, token expiry or disconnection releases the subscription.
+The stream checks for stale GPS even if pings stop. Idle streams send a keepalive comment at least every 15 seconds. A default reconnect returns current state. The durable timeline is available separately. Terminal status, token expiry or disconnection releases the subscription.
 
 ### One delivery on Render
 
@@ -238,6 +244,8 @@ The admin view at `GET /api/ops/delays` returns up to 500 open orders. Signals i
 
 The console creates two fixed orders, a restaurant, a customer and one rider per run. An in-process HTTP client signs fresh synthetic payments and calls the same endpoints as an external client. No user-supplied payment or order ID can be signed through the demo. Its observer can read only its own synthetic customer's data for five minutes. A later run removes old demo data after one hour of rider inactivity. The server caps concurrent demo drivers at 12.
 
+The separate race demo gives a single synthetic rider a 90-second token with access to its own offers, acceptance and an audit scoped to the signed order. Fixed test inputs exercise the payment and idempotency guards before dispatch. The browser issues 20 independent HTTP requests. A final read counts committed assignments, accepted offers and payments. HTTP concurrency depends on the client and proxy. SQLite still serializes the writes. Unclaimed synthetic jobs are cancelled on the first due pass after they reach two minutes of age.
+
 Token buckets use monotonic time and retain at most 20,000 keys per process. Rejections include `Retry-After`. Restarting resets the buckets. This complements the role and ownership checks.
 
 | Operation | Key | Burst | Refill |
@@ -247,6 +255,8 @@ Token buckets use monotonic time and retain at most 20,000 keys per process. Rej
 | Ask support | Viewer | 20 | 2/s |
 | Seed test actors | Client IP | 40 | 1/s |
 | Start demo | Client IP | 5 | 1 per 15 s |
+| Start race | Client IP | 3 | 1 per 20 s |
+| Test offer polling and acceptance | Synthetic rider | 50 | 2/s |
 
 The health endpoint reads the job table and requires a successful worker pass within ten seconds. The admin metrics endpoint reports counts across the database, including demo traffic, and process-local worker and stream statistics. The benchmark always uses its own empty file.
 

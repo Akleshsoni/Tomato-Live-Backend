@@ -42,7 +42,7 @@ from store import (
     write,
 )
 from support import answer, delay
-from tracking import listeners, notify, notify_rider, stream
+from tracking import listeners, notify, notify_rider, resume_position, stream
 
 key = os.environ["JWT_SECRET"]
 if len(key) < 32:
@@ -73,7 +73,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Tomato Live",
-    version="1.3",
+    version="1.4",
     responses={
         422: {"model": schemas.ErrorResponse, "description": "Validation error"},
         "default": {
@@ -159,7 +159,9 @@ async def auth(credentials=bearer):
         fail(401, "Invalid or expired token")
     if user["role"] != "admin":
         current = actor(user["sub"])
-        role = "customer" if user["role"] == "observer" else user["role"]
+        role = {"observer": "customer", "probe": "rider"}.get(
+            user["role"], user["role"]
+        )
         if not current or current["role"] != role:
             fail(401, "Actor unavailable. Request fresh test credentials.")
     return user
@@ -395,7 +397,8 @@ async def payment(request: Request, b: Event, x_signature: Annotated[str, Header
         sql("INSERT INTO payments VALUES(?,?)", (b.id, o["id"]))
         sql("UPDATE orders SET paid=1,updated=? WHERE id=?", (now(), o["id"]))
         record(o["id"], "PAID")
-        return view(order(o["id"]))
+    notify(o["id"])
+    return view(order(o["id"]))
 
 
 class Change(BaseModel):
@@ -518,6 +521,14 @@ async def location(id: str, b: Point, u: User):
     return {"online": True}
 
 
+def check_offer_access(u, rider_id):
+    if u["role"] == "probe":
+        require(u, "probe", rider_id)
+        limit("probe", rider_id, 50, 2)
+    else:
+        require(u, "rider", rider_id)
+
+
 @app.get(
     "/api/riders/{id}/offers",
     summary="List outstanding offers",
@@ -525,7 +536,7 @@ async def location(id: str, b: Point, u: User):
     tags=["Riders"],
 )
 async def offers(id: str, u: User):
-    require(u, "rider", id)
+    check_offer_access(u, id)
     return {
         "offers": [
             dict(r)
@@ -544,7 +555,7 @@ async def offers(id: str, u: User):
     tags=["Riders"],
 )
 async def take(id: str, offerId: str, u: User):
-    require(u, "rider", id)
+    check_offer_access(u, id)
     assigned = accept(id, offerId)
     notify_rider(id)
     return view(assigned)
@@ -588,12 +599,21 @@ async def timeline(id: str, u: User):
     responses={200: {"content": {"text/event-stream": {}}}},
     response_class=StreamingResponse,
 )
-async def track(id: str, u: User):
-    """Stream the current order as SSE. Each data frame has id, status, rider_id, location and eta_seconds. Use a streaming client such as curl -N."""
+async def track(
+    id: str,
+    u: User,
+    resume: bool = False,
+    last_event_id: Annotated[str | None, Header(max_length=100)] = None,
+):
+    """Stream current order snapshots as SSE. Use resume=true for milestone IDs. On reconnect send Last-Event-ID to receive missed milestones alongside fresh tracking data. A truncated history can be read at /timeline."""
     access(order(id), u)
-
+    cursor = (
+        resume_position(id, last_event_id)
+        if resume or last_event_id is not None
+        else None
+    )
     return StreamingResponse(
-        stream(id, u["exp"]),
+        stream(id, u["exp"], cursor),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -613,7 +633,7 @@ class Ask(BaseModel):
 
 @app.post(
     "/api/support/ask",
-    summary="Ask about location, delay, ETA, payment, route or latest event",
+    summary="Ask about location, delay, ETA, payment, dispatch, route or latest event",
     response_model=schemas.SupportReply,
     tags=["Support"],
 )
@@ -725,3 +745,58 @@ async def start_demo(request: Request):
 )
 async def api_status():
     return JSONResponse(monitoring.status(), headers={"Cache-Control": "no-store"})
+
+
+@app.post(
+    "/api/demo/race",
+    summary="Create one isolated offer for a concurrency test",
+    tags=["Evaluation"],
+    status_code=201,
+    response_model=schemas.RaceStart,
+)
+async def race(request: Request):
+    """Issue a 90-second token limited to offer polling, acceptance and this run's audit. Only synthetic input is signed."""
+    if os.getenv("ENABLE_EVAL", "").lower() not in ("1", "true"):
+        fail(404, "Disabled")
+    limit("race", request.client.host if request.client else "local", 3, 1 / 20)
+    demo.purge_old_runs()
+    actors = create_actors(
+        Seed(
+            riders=1,
+            restaurants=1,
+            customers=1,
+            near=demo.point(demo.SHOP),
+            rider_capacity=1,
+        ),
+        run=uid(),
+    )
+    rider = actors["riders"][0]["id"]
+    checks = await demo.race_order(app, actors, secret.decode())
+    token = jwt.encode(
+        {
+            "sub": rider,
+            "role": "probe",
+            "order": checks["order_id"],
+            "exp": int(now()) + 90,
+        },
+        key,
+        algorithm="HS256",
+    )
+    return JSONResponse(
+        {**checks, "rider_id": rider, "token": token},
+        status_code=201,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get(
+    "/api/demo/race/result",
+    summary="Read the committed results of this test",
+    response_model=schemas.RaceResult,
+    tags=["Evaluation"],
+)
+async def race_report(u: User):
+    require(u, "probe")
+    return JSONResponse(
+        demo.race_result(u["order"], u["sub"]), headers={"Cache-Control": "no-store"}
+    )

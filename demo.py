@@ -7,7 +7,7 @@ import time
 import httpx
 
 from simulate import auth, payment, signed
-from store import now, sql, uid, write
+from store import now, one, sql, uid, write
 
 # The city diagram is a local projection. Motion is accelerated, not real traffic.
 PATH = [
@@ -160,3 +160,63 @@ async def start(app, actors, secret):
     runs.add(task)
     task.add_done_callback(runs.discard)
     return ids
+
+
+async def race_order(app, actors, secret):
+    """Create a fixed synthetic order. The browser drives the contested writes."""
+    shop, customer = actors["restaurants"][0], actors["customers"][0]
+    async with client(app) as c:
+
+        async def place():
+            return await post(
+                c,
+                "orders",
+                customer,
+                headers={"Idempotency-Key": "same-checkout"},
+                json={
+                    "restaurant_id": shop["id"],
+                    "total": 18900,
+                    "delivery_location": point(FIRST),
+                },
+            )
+
+        order = await place()
+        duplicate = await place()
+        i = order["id"]
+        status = f"orders/{i}/status"
+        accepted = {"status": "ACCEPTED"}
+        unpaid = await c.post(status, headers=auth(shop), json=accepted)
+        event = payment(order)
+        signed_body = signed(event, secret)
+        invalid = await c.post("payments/webhook", **signed(event, uid()))
+        await post(c, "payments/webhook", **signed_body)
+        replay = await c.post("payments/webhook", **signed_body)
+        await post(c, status, shop, json=accepted)
+        await post(c, status, shop, json={"status": "READY"})
+    return {
+        "order_id": i,
+        "same_order": duplicate["id"] == i,
+        "unpaid_status": unpaid.status_code,
+        "invalid_signature_status": invalid.status_code,
+        "replay_status": replay.status_code,
+    }
+
+
+def race_result(i, rider):
+    # This order and rider come only from server-signed claims.
+    return {
+        "order_id": i,
+        "assignments": one(
+            "SELECT count(*) FROM history WHERE order_id=? AND event='ASSIGNED'", i
+        )[0],
+        "accepted_offers": one(
+            "SELECT count(*) FROM offers WHERE order_id=? AND rider_id=? AND state='accepted'",
+            i,
+            rider,
+        )[0],
+        "payments": one("SELECT count(*) FROM payments WHERE order_id=?", i)[0],
+        "claimed": bool(
+            one("SELECT 1 FROM orders WHERE id=? AND rider_id=? AND paid=1", i, rider)
+        ),
+        "queued": bool(one("SELECT 1 FROM jobs WHERE order_id=?", i)),
+    }
