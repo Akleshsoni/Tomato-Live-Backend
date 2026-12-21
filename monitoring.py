@@ -71,6 +71,36 @@ class Observe:
             raise
 
 
+def incidents():
+    t = now()
+    faults = sql(
+        """SELECT f.order_id, f.attempts, f.kind, f.failed_at, f.parked, j.due AS next_attempt
+       FROM dispatch_faults f LEFT JOIN jobs j ON j.order_id=f.order_id
+       ORDER BY f.parked DESC,f.failed_at LIMIT 100"""
+    )
+    stale = sql(
+        """SELECT o.id AS order_id, o.status, o.rider_id, a.seen AS last_ping
+       FROM orders o JOIN actors a ON o.rider_id=a.id
+       WHERE o.status IN ('READY','PICKED_UP') AND a.seen<=?
+       ORDER BY a.seen LIMIT 100""",
+        (t - 60,),
+    )
+    return {
+        "dispatch": [dict(r) for r in faults],
+        "stale_riders": [
+            dict(
+                r,
+                action=(
+                    "confirm_with_restaurant"
+                    if r["status"] == "READY"
+                    else "contact_rider"
+                ),
+            )
+            for r in stale
+        ],
+    }
+
+
 def status():
     t = now()
     oldest = one("SELECT min(due) FROM jobs WHERE due<=?", t)[0]
@@ -79,6 +109,9 @@ def status():
     errors = sum(code >= 500 for code, _ in samples)
     p95 = percentile([ms for _, ms in samples])
     warnings = []
+    parked = one("SELECT count(*) FROM dispatch_faults WHERE parked=1")[0]
+    if parked:
+        warnings.append("Dispatch jobs awaiting review")
     if lag > 5:
         warnings.append("Worker heartbeat stale")
     if backlog > 5:
@@ -96,6 +129,10 @@ def status():
     return {
         "status": "degraded" if warnings else "ok",
         "alerts": warnings,
+        "parked_jobs": parked,
+        "retrying_jobs": one("SELECT count(*) FROM dispatch_faults WHERE parked=0")[0],
+        "queued_jobs": one("SELECT count(*) FROM jobs")[0],
+        "recent_offers_ms": recent_offers(24),
         "uptime_seconds": round(time.monotonic() - started),
         "sample_count": len(samples),
         "response_p95_ms": p95,
@@ -107,21 +144,25 @@ def status():
     }
 
 
-def diagnostics():
+def recent_offers(limit):
+    # Bound history work to recent first offers. Return timings only, oldest first.
     recent = sql(
         """SELECT h.at - (SELECT min(r.at) FROM history r WHERE r.order_id=h.order_id AND r.event='READY')
         FROM history h WHERE h.event='OFFERED' AND NOT EXISTS (
         SELECT 1 FROM history earlier WHERE earlier.order_id=h.order_id AND earlier.event='OFFERED' AND earlier.seq<h.seq)
-        ORDER BY h.at DESC LIMIT 500"""
+        ORDER BY h.at DESC LIMIT ?""",
+        (limit,),
     )
+    return [round(1000 * row[0], 2) for row in recent if row[0] is not None][::-1]
+
+
+def diagnostics():
     return {
         "summary": status(),
         "rate_limited_total": totals["limited"],
         "server_errors_total": totals[5],
         "route_p95_ms": {name: percentile(values) for name, values in timings.items()},
-        "first_offer_p95_ms": percentile(
-            [1000 * r[0] for r in recent if r[0] is not None]
-        ),
+        "first_offer_p95_ms": percentile(recent_offers(500)),
         "checkpoint_time": vault.last_success if vault else None,
         "checkpoint_failures": vault.failures if vault else 0,
     }

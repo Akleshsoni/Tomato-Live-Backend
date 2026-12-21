@@ -69,6 +69,7 @@ erDiagram
     ACTORS o|--o{ ORDERS : delivers
     ORDERS ||--o| PAYMENTS : records
     ORDERS ||--o| JOBS : queues
+    ORDERS ||--o| DISPATCH_FAULTS : tracks
     ORDERS ||--o{ OFFERS : generates
     ACTORS ||--o{ OFFERS : receives
     ORDERS ||--o{ HISTORY : records
@@ -84,6 +85,7 @@ The three links between actors and orders represent different roles. Each order 
 | `orders` | Unique `(customer_id, idem)` | Keeps the normalized request, total, payment flag, status and optional rider. |
 | `payments` | Unique event ID and unique order ID | Prevents duplicate events and multiple successful payments for the same order. |
 | `jobs` | Primary key `order_id`, indexed `due` | Schedules the next dispatch attempt or offer timeout. |
+| `dispatch_faults` | One row per failing order | Retains consecutive failures, error type, time and paused state across restarts. |
 | `offers` | Partial unique index on `order_id` | Preserves offer history while allowing only one open or accepted offer per order. |
 | `stops` | Primary key `order_id`, unique route and position | Stores ordered stops. Customers never receive another customer's coordinates. |
 | `history` | Sequence number, indexed by order | Records state, offer, payment and batch milestones inside their write transactions. |
@@ -155,6 +157,32 @@ The API compares server time to `expires` inside the transaction. Even if the wo
 
 The worker handles up to eight due jobs per pass and yields for 3 ms after a full pass. When the queue has no more due work it sleeps for 50 ms. Jobs survive process restarts when the database file survives. If an assigned rider stops sending pings, the order stays assigned and tracking becomes unavailable.
 
+### Recovering a delivery
+
+GPS silence removes a rider from candidate searches after 60 seconds. It cannot establish who holds the food. An admin can inspect `GET /api/ops/incidents`. For a stale pickup the owning restaurant confirms that the order remains in its custody. For a stale delivery the action is to contact the rider.
+
+```mermaid
+flowchart TD
+    A["GPS silent for 60 seconds"] --> B{"Order already picked up?"}
+    B -->|Yes| C["Keep rider and flag for contact"]
+    B -->|No| D{"Kitchen confirms custody?"}
+    D -->|No| E["Keep assignment and hide stale ETA"]
+    D -->|Yes| F{"Still READY with same stale rider?"}
+    F -->|No| G["Reject stale request"]
+    F -->|Yes| H["Revoke offer and enqueue atomically"]
+    H --> I["Worker searches for another rider"]
+```
+
+Under `BEGIN IMMEDIATE`, `confirm_redispatch` checks ownership, expected rider, freshness and order state. It revokes the accepted offer, removes both old route positions, clears the rider, enqueues a job and records `REDISPATCHED`. A paired order keeps its own assignment. The revoked rider can no longer read the order, collect it or receive another offer for that order. Updating subscribers happens after commit.
+
+The same write lock guards pickup. If pickup commits first the restaurant sees 409. If redispatch commits first the old pickup sees 409 while unassigned or 403 once another rider accepts. In a two-rider switch the audit history contains two assignments separated by an explicit revocation. Only one can be active.
+
+### Failed jobs
+
+A transaction rolls back if reservation creation fails. The worker records a separate retry for the affected order, with delays of 1, 2 and 4 seconds. A fourth consecutive failure removes the due job and marks its fault row as parked. The admin view reports the exception class without exposing its message. A successful retry clears prior failures. An empty nearby rider pool is an ordinary one-second retry. Database-wide operational errors go to the worker retry loop.
+
+A parked job raises an alert and customer support reports a pause. An admin can resolve the cause and submit a replay. Deleting the parked row and recreating the job in one transaction allows only one concurrent replay to succeed. Cancellation clears both queue and fault state. The integration test injects an SQLite trigger into a disposable database, verifies that an unrelated order proceeds, restarts the worker and races five replay requests.
+
 ## Route batching
 
 When a rider accepts a second order, [the planner](routes.py) considers two active, unbatched `READY` orders from one restaurant. It sorts destinations by distance from the restaurant. With two drops and no return leg, the shorter first leg minimizes total travel because the distance between the drops is the same either way.
@@ -200,9 +228,9 @@ Rider selection and the batch detour check still use geographic distance. The ro
 
 ### Support and delay classification
 
-After access checks, a local multinomial Naive Bayes classifier scores recognized words against six curated vocabularies with add-one smoothing. The intents are status, delay, ETA, payment, timeline and batch. Devanagari or recognized Hinglish phrases select Hindi replies. Unknown words alone trigger a list of supported topics. This small model can misclassify mixed or ambiguous questions.
+After access checks, a local multinomial Naive Bayes classifier scores recognized words against seven curated vocabularies with add-one smoothing. The intents are status, delay, ETA, payment, timeline, dispatch and batch. Devanagari or recognized Hinglish phrases select Hindi replies. Unknown words alone trigger a list of supported topics. This small model can misclassify mixed or ambiguous questions.
 
-Each reply calls `get_order_tracking` and `classify_delay`. Payment and timeline questions also call `get_payment_state` or `get_latest_event`. Only these read-only functions supply facts. The API reports their names. No prompt can invoke a write operation or supply a different order through the question. The tracking tool shares its snapshot with SSE. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
+Each reply calls `get_order_tracking` and `classify_delay`. Delay and dispatch questions use `get_dispatch_summary` to count offers, expirations and confirmed replacements without identifying earlier riders. Payment and timeline questions also call `get_payment_state` or `get_latest_event`. Only these read-only functions supply facts. The API reports their names. No prompt can invoke a write operation or supply a different order through the question. The tracking tool shares its snapshot with SSE. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
 
 The admin view at `GET /api/ops/delays` returns up to 500 open orders. Signals include pending payment, restaurant acceptance, rider availability and stale GPS. Preparation over 15 minutes, pickup over 10 minutes after assignment and delivery over 30 minutes trigger duration flags. The service has no traffic or incident feed, so it cannot infer the underlying cause.
 
@@ -238,7 +266,7 @@ On startup the service checks the checkpoint before initializing tables. A missi
 | --- | --- | --- |
 | Single SQLite writer and local job table | Long queries block the event loop. Ephemeral hosting can erase orders and jobs. | Use persistent storage now. For multiple replicas, move to PostgreSQL/PostGIS with row locks and a transactional outbox. |
 | In-process SSE queues | Slow subscribers may miss intermediate snapshots. Separate replicas would not share events. | Use shared event delivery with replay cursors for multiple instances. |
-| Assignment retained after signal loss | A silent rider can leave an order stranded. | Add an operator recovery flow that verifies custody before reassignment. |
+| Restaurant confirmation before reassignment | A kitchen must actively confirm custody. A silent rider after pickup requires human follow-up. | Add verified handoff records and incident escalation. |
 | Offline road graph | The extract has limited coverage and assumed speeds. | Extend coverage and measure error against observed journeys. |
 | Evaluation-only pricing and accounts | Clients supply mock prices. The actor endpoint can create test identities. | Disable evaluation hooks outside testing and add catalog pricing, managed identity, refunds and monitoring. |
 

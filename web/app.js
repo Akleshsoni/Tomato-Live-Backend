@@ -25,6 +25,11 @@ const titles = {
   READY: "Ready for pickup",
   OFFERED: "Offer sent",
   OFFER_EXPIRED: "Offer expired",
+  DISPATCH_RETRY: "Retry scheduled",
+  DISPATCH_PAUSED: "Dispatch paused",
+  DISPATCH_RECOVERED: "Dispatch recovered",
+  DISPATCH_RESUMED: "Back in queue",
+  REDISPATCHED: "Finding a new rider",
   ASSIGNED: "Rider assigned",
   BATCHED: "Route planned",
   PICKED_UP: "Picked up",
@@ -246,6 +251,7 @@ async function ask(question) {
       get_order_tracking: "Tracking",
       classify_delay: "Delay check",
       get_latest_event: "Timeline",
+      get_dispatch_summary: "Dispatch",
       get_payment_state: "Payment",
     };
     set(
@@ -270,12 +276,39 @@ $("#ask").onsubmit = (event) => {
   ask($("#question").value);
 };
 
+function offerChart(values) {
+  const list = $("#samples");
+  list.replaceChildren();
+  list.hidden = !values.length;
+  const fmt = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms.toFixed(1) + " ms");
+  const max = Math.max(1, ...values);
+  values.forEach((ms, index) => {
+    const bar = document.createElement("li");
+    bar.style.height = Math.max(4, (100 * ms) / max) + "%";
+    bar.title = "Order " + (index + 1) + " · " + fmt(ms);
+    bar.setAttribute("aria-label", bar.title);
+    list.append(bar);
+  });
+  set("#offerRange", values.length ? "Latest " + fmt(values.at(-1)) : "");
+  set(
+    "#sampleNote",
+    values.length
+      ? "Last " + values.length + " first offers · Oldest to newest · Peak " + fmt(Math.max(...values))
+      : "No first offers recorded yet. Run the demo to create two test orders.",
+  );
+}
+
 async function refresh() {
+  if ($("#refresh").disabled) return;
   $("#refresh").disabled = true;
   set("#summary", "Checking…");
   try {
     const data = await (await api("/api/status", { signal: AbortSignal.timeout(10000) })).json();
     set("#summary", data.status === "ok" ? "Healthy" : "Needs attention");
+    set("#queued", data.queued_jobs);
+    set("#retrying", data.retrying_jobs);
+    set("#paused", data.parked_jobs);
+    offerChart(data.recent_offers_ms);
     set("#latency", data.response_p95_ms == null ? "No samples" : data.response_p95_ms + " ms");
     set("#heartbeat", data.worker_lag_ms + " ms ago");
     set("#overdue", data.oldest_due_ms + " ms");
@@ -289,7 +322,11 @@ async function refresh() {
     );
   } catch {
     set("#summary", "Unavailable");
-    ["#latency", "#heartbeat", "#overdue", "#errors"].forEach((key) => set(key, "—"));
+    offerChart([]);
+    set("#sampleNote", "Dispatch measurements unavailable.");
+    ["#latency", "#heartbeat", "#overdue", "#errors", "#queued", "#retrying", "#paused"].forEach((key) =>
+      set(key, "—"),
+    );
     set("#advisory", "Could not fetch the latest metrics.");
   } finally {
     $("#refresh").disabled = false;
@@ -341,6 +378,7 @@ async function watch(run, n) {
       render(run);
       if (!previous || data.status !== previous.status || data.stops_before !== previous.stops_before) {
         await timeline(run, n);
+        if ($("#monitor").open && n === 1 && data.stops_before != null) refresh();
       }
     }
   }
@@ -366,6 +404,7 @@ $("#run").onclick = async () => {
     await Promise.all([watch(run, 0), watch(run, 1)]);
     moveTo(paths.length - 1);
     set("#run span", "Run again");
+    if ($("#monitor").open) refresh();
   } catch (e) {
     ctl.abort();
     session = null;

@@ -31,6 +31,13 @@ def audit(db, n):
         == n
     )
     assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM dispatch_faults").fetchone()[0] == 0
+    assert (
+        db.execute(
+            "SELECT COUNT(*) FROM history WHERE event IN ('DISPATCH_RETRY','DISPATCH_PAUSED')"
+        ).fetchone()[0]
+        == 0
+    )
     assert (
         db.execute("SELECT COUNT(*) FROM offers WHERE state='open'").fetchone()[0] == 0
     )
@@ -73,7 +80,9 @@ def audit(db, n):
 
     return {
         "delivered": n,
-        "riders": 100,
+        "riders": db.execute(
+            "SELECT COUNT(*) FROM actors WHERE role='rider'"
+        ).fetchone()[0],
         "duplicate_assignments": duplicate,
         "capacity_violations": violations,
         "peak_active": peak,
@@ -153,9 +162,18 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run without -O so validation stays enabled")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
         "--paced",
         action="store_true",
         help="Run 30 waves across 5 kitchens with customer SSE streams",
     )
-    asyncio.run(benchmark(paced=parser.parse_args().paced))
+    group.add_argument(
+        "--stress",
+        action="store_true",
+        help="Run 1000 tracked deliveries with 500 riders locally",
+    )
+    args = parser.parse_args()
+    asyncio.run(
+        benchmark(n=1000 if args.stress else 300, paced=args.paced or args.stress)
+    )

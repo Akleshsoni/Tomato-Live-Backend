@@ -89,6 +89,7 @@ class SupportReply(BaseModel):
     eta_seconds: int | None
     distance_m: int | None
     eta_source: str
+    dispatch_issue: str | None
     language: str
     stops_before: int | None = None
     answer: str
@@ -107,7 +108,33 @@ class Delay(BaseModel):
     reason: str
 
 
+class DispatchFault(BaseModel):
+    order_id: str
+    attempts: int
+    kind: str
+    failed_at: float
+    parked: bool
+    next_attempt: float | None
+
+
+class LostContact(BaseModel):
+    order_id: str
+    rider_id: str
+    last_ping: float
+    status: str
+    action: str
+
+
+class Incidents(BaseModel):
+    dispatch: list[DispatchFault]
+    stale_riders: list[LostContact]
+
+
 class ServiceStatus(BaseModel):
+    recent_offers_ms: list[float]
+    parked_jobs: int
+    retrying_jobs: int
+    queued_jobs: int
     status: str
     alerts: list[str]
     uptime_seconds: int

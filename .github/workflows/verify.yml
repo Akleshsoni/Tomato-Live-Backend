@@ -29,11 +29,15 @@ jobs:
       - name: Create isolated environment
         run: |
           python3.12 -m venv .venv
-          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pip install -r requirements.txt "coverage>=7.10,<8"
       - name: Run HTTP, routing and recovery tests
         env:
+          TEST_COVERAGE: "1"
           TEST_PG: postgresql://postgres@127.0.0.1:5432/recovery_test
-        run: .venv/bin/python -m unittest -v
+        run: |
+          .venv/bin/python -m coverage run -m unittest -v
+          .venv/bin/python -m coverage combine
+          .venv/bin/python -m coverage report --fail-under=90
       - name: Audit 300 synthetic orders
         run: .venv/bin/python benchmark.py
       - name: Verify single-worker Docker startup and bundled assets

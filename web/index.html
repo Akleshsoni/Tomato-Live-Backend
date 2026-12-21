@@ -263,7 +263,7 @@
           </form>
           <div class="chips">
             <button disabled>Where is my order?</button><button disabled>Why is it late?</button
-            ><button lang="hi" disabled>कब आएगा?</button>
+            ><button lang="hi" disabled>कब आएगा?</button><button disabled>How many offers?</button>
           </div>
           <small id="source"></small>
         </section>
@@ -276,6 +276,30 @@
           <div><small>Oldest overdue job</small><b id="overdue">—</b></div>
           <div><small>Server errors</small><b id="errors">—</b></div>
         </div>
+        <section class="dispatch-metrics" aria-label="Dispatch performance">
+          <div>
+            <div class="pulsehead">
+              <h3>Time to first offer</h3>
+              <span id="offerRange"></span>
+            </div>
+            <ol id="samples" aria-label="Recent orders from oldest to newest"></ol>
+            <p id="sampleNote">Waiting for offers</p>
+          </div>
+          <dl class="job-counts">
+            <div>
+              <dt>Queued jobs</dt>
+              <dd id="queued">—</dd>
+            </div>
+            <div>
+              <dt>Retrying</dt>
+              <dd id="retrying">—</dd>
+            </div>
+            <div>
+              <dt>Awaiting review</dt>
+              <dd id="paused">—</dd>
+            </div>
+          </dl>
+        </section>
         <div class="diagnosis">
           <span id="advisory" aria-live="polite"></span><button id="refresh">Refresh</button>
         </div>

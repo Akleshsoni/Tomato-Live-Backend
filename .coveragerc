@@ -1,0 +1,16 @@
+[run]
+source = .
+sigterm = true
+parallel = true
+relative_files = true
+omit =
+    .venv/*
+    test_*.py
+    simulate.py
+    benchmark.py
+    paced.py
+    build_roads.py
+
+[report]
+show_missing = true
+precision = 1

@@ -23,6 +23,7 @@ from recovery import checkpoint_loop
 from store import (
     accept,
     actor,
+    confirm_redispatch,
     db,
     fail,
     now,
@@ -31,6 +32,7 @@ from store import (
     ping,
     pool,
     record,
+    replay_dispatch,
     rider_route,
     sql,
     uid,
@@ -52,7 +54,7 @@ if not secret:
 
 @asynccontextmanager
 async def lifespan(app):
-    task = asyncio.create_task(worker())
+    task = asyncio.create_task(worker(notify))
     stop = asyncio.Event()
     saver = asyncio.create_task(checkpoint_loop(db, vault, stop)) if vault else None
     try:
@@ -71,7 +73,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Tomato Live",
-    version="1.2",
+    version="1.3",
     responses={
         422: {"model": schemas.ErrorResponse, "description": "Validation error"},
         "default": {
@@ -429,6 +431,7 @@ async def change(id: str, b: Change, u: User):
             if o["status"] not in ("PLACED", "ACCEPTED", "READY"):
                 fail(409, "Cannot cancel")
             sql("DELETE FROM jobs WHERE order_id=?", (id,))
+            sql("DELETE FROM dispatch_faults WHERE order_id=?", (id,))
             sql(
                 "UPDATE offers SET state='closed' WHERE order_id=? AND state IN ('open','accepted')",
                 (id,),
@@ -451,6 +454,53 @@ async def change(id: str, b: Change, u: User):
     if o["rider_id"]:
         notify_rider(o["rider_id"])
     return view(order(id))
+
+
+class Redispatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rider_id: str = Field(min_length=1, max_length=100)
+    food_at_restaurant: bool = Field(strict=True)
+
+
+@app.post(
+    "/api/orders/{id}/redispatch",
+    tags=["Orders"],
+    response_model=schemas.Order,
+    summary="Confirm a stale rider has not collected the food",
+)
+async def redispatch(id: str, b: Redispatch, u: User):
+    """The owning restaurant must confirm custody. Only READY orders with 60 seconds of rider silence qualify. A successful call queues a fresh search."""
+    require(u, "restaurant")
+    if not b.food_at_restaurant:
+        fail(409, "Confirm that the food is at the restaurant")
+    updated = confirm_redispatch(id, u["sub"], b.rider_id)
+    notify(id)
+    notify_rider(b.rider_id)
+    return view(updated)
+
+
+@app.get(
+    "/api/ops/incidents",
+    tags=["Operations"],
+    response_model=schemas.Incidents,
+    summary="List failed jobs and deliveries with lost GPS",
+)
+async def incidents(u: User):
+    require(u, "admin")
+    return monitoring.incidents()
+
+
+@app.post(
+    "/api/ops/dispatch/{id}/retry",
+    tags=["Operations"],
+    response_model=schemas.Order,
+    summary="Requeue a paused job after resolving the fault",
+)
+async def retry_dispatch(id: str, u: User):
+    require(u, "admin")
+    o = replay_dispatch(id)
+    notify(id)
+    return view(o)
 
 
 @app.post(

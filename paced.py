@@ -12,21 +12,36 @@ from simulate import auth, payment, signed
 
 
 async def run_paced(url, n, secret):
-    if n != 300 or not url.startswith("http://127.0.0.1:"):
+    if n not in (300, 1000) or not url.startswith("http://127.0.0.1:"):
         raise ValueError("Use the private server started by benchmark.py --paced")
     rng = random.Random(2026)
+    rider_count, wave_size, interval = (500, 50, 4.8) if n == 1000 else (100, 10, 3.8)
     riders, restaurants, customers = [], [], []
     pending_customers = {}
     claimed, delivered, streamed = set(), set(), set()
     stopped = asyncio.Event()
-    async with httpx.AsyncClient(
-        base_url=url + "/api/", timeout=12, trust_env=False
-    ) as client:
+    # Long-lived tracking sockets must never starve the POSTs that close them.
+    requests = asyncio.Semaphore(36)
+    async with (
+        httpx.AsyncClient(
+            base_url=url + "/api/",
+            timeout=15,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=40),
+        ) as client,
+        httpx.AsyncClient(
+            base_url=url + "/api/",
+            timeout=15,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=240),
+        ) as streams,
+    ):
 
         async def post(path, actor=None, **kwargs):
             if actor:
                 kwargs.setdefault("headers", {}).update(auth(actor))
-            response = await client.post(path, **kwargs)
+            async with requests:
+                response = await client.post(path, **kwargs)
             response.raise_for_status()
             return response.json()
 
@@ -36,9 +51,9 @@ async def run_paced(url, n, secret):
                 "eval/actors",
                 json={
                     "near": centre,
-                    "riders": 20,
+                    "riders": rider_count // 5,
                     "restaurants": 1,
-                    "customers": 60,
+                    "customers": n // 5,
                     "rider_capacity": 2,
                 },
             )
@@ -99,7 +114,7 @@ async def run_paced(url, n, secret):
             rid = rider["id"]
             order = await post(f"riders/{rid}/offers/{offer['offer_id']}/accept", rider)
             assert order["id"] == i and order["rider_id"] == rid
-            async with client.stream(
+            async with streams.stream(
                 "GET", f"orders/{i}/track", headers=auth(pending_customers[i])
             ) as stream:
                 stream.raise_for_status()
@@ -127,18 +142,21 @@ async def run_paced(url, n, secret):
             delivered.add(i)
 
         async def poll(r):
-            res = await client.get(f"riders/{r['id']}/offers", headers=auth(r))
+            async with requests:
+                res = await client.get(f"riders/{r['id']}/offers", headers=auth(r))
             res.raise_for_status()
             return r, res.json()["offers"]
 
         async with asyncio.TaskGroup() as group:
             group.create_task(ping())
             start = time.monotonic()
-            for k in range(0, n, 10):
-                await asyncio.sleep(max(0, start + 3.8 * (k // 10) - time.monotonic()))
-                await asyncio.gather(*(place(j) for j in range(k, k + 10)))
+            for k in range(0, n, wave_size):
+                await asyncio.sleep(
+                    max(0, start + interval * (k // wave_size) - time.monotonic())
+                )
+                await asyncio.gather(*(place(j) for j in range(k, k + wave_size)))
                 scheduled = set()
-                while len(scheduled) < 10:
+                while len(scheduled) < wave_size:
                     await asyncio.sleep(0.12)
                     for r, offers in await asyncio.gather(
                         *(poll(r) for r, _ in riders)
@@ -156,6 +174,6 @@ async def run_paced(url, n, secret):
             "restaurants": len(restaurants),
             "customers": len(customers),
             "verified_streams": len(streamed),
-            "waves": 30,
-            "wave_interval_seconds": 3.8,
+            "waves": n // wave_size,
+            "wave_interval_seconds": interval,
         }

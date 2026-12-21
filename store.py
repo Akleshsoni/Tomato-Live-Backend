@@ -65,6 +65,12 @@ CREATE INDEX IF NOT EXISTS active ON orders(rider_id,status);
 CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY,order_id TEXT UNIQUE REFERENCES orders(id));
 CREATE TABLE IF NOT EXISTS jobs(order_id TEXT PRIMARY KEY REFERENCES orders(id),due REAL);
 CREATE INDEX IF NOT EXISTS due ON jobs(due);
+CREATE TABLE IF NOT EXISTS dispatch_faults(
+ order_id TEXT PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+ attempts INTEGER NOT NULL, failed_at REAL NOT NULL,
+ kind TEXT NOT NULL, parked INTEGER NOT NULL CHECK(parked IN (0,1)));
+CREATE INDEX IF NOT EXISTS waiting_pickups ON orders(status,rider_id)
+ WHERE status IN ('READY','PICKED_UP');
 CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,order_id TEXT REFERENCES orders(id),
  rider_id TEXT REFERENCES actors(id),expires REAL,state TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS exclusive_offer ON offers(order_id) WHERE state IN ('open','accepted');
@@ -198,7 +204,8 @@ def nearest(o, t, radius):
         """SELECT a.* FROM geo g JOIN actors a ON a.seq=g.seq
  WHERE g.south<=? AND g.north>=? AND g.west<=? AND g.east>=? AND a.seen>?
  AND (SELECT run FROM demo_actors WHERE actor_id=a.id) IS ?
- AND NOT EXISTS(SELECT 1 FROM offers f WHERE f.order_id=? AND f.rider_id=a.id AND f.expires>?)
+ AND NOT EXISTS(SELECT 1 FROM offers f WHERE f.order_id=? AND f.rider_id=a.id
+                AND (f.expires>? OR f.state='revoked'))
  AND a.capacity > (SELECT count(*) FROM orders WHERE rider_id=a.id AND status IN ('READY','PICKED_UP'))
  + (SELECT count(*) FROM offers WHERE rider_id=a.id AND state='open' AND expires>?)""",
         (
@@ -235,50 +242,139 @@ def dispatch_policy(o, t):
     return 5, "NORMAL"
 
 
-def dispatch():
+def confirm_redispatch(i, shop, rider):
+    """Restaurant confirms it still holds the food. The worker selects the replacement."""
     with write():
-        t = now()
-        job = one("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 1", t)
-        if not job:
-            return False
-        i = job[0]
         o = order(i)
-        expired = sql(
-            "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",
-            (i, t),
+        if o["restaurant_id"] != shop:
+            fail(403, "Forbidden")
+        if o["status"] != "READY" or o["rider_id"] != rider:
+            fail(409, "Pickup or assignment already changed")
+        t = now()
+        if actor(rider)["seen"] > t - 60:
+            fail(409, "Rider is still online")
+        revoked = sql(
+            "UPDATE offers SET state='revoked' WHERE order_id=? AND rider_id=? AND state='accepted'",
+            (i, rider),
         )
-        if expired.rowcount:
-            record(i, "OFFER_EXPIRED")
-        if o["status"] != "READY" or o["rider_id"]:
-            sql("DELETE FROM jobs WHERE order_id=?", (i,))
-            return True
-        radius, policy = dispatch_policy(o, t)
-        rider = nearest(o, t, radius)
-        due = now() + (30 if rider else 1)
-        if rider:
-            record(i, "OFFERED", policy)
-            sql("INSERT INTO offers VALUES(?,?,?,?,'open')", (uid(), i, rider, due))
-        sql("UPDATE jobs SET due=? WHERE order_id=?", (due, i))
-    return True
+        if revoked.rowcount != 1:
+            fail(409, "Assignment no longer active")
+        # Remove both positions. The other delivery remains with its original rider.
+        route = stop(i)
+        if route:
+            sql("DELETE FROM stops WHERE route_id=?", (route["route_id"],))
+        sql("UPDATE orders SET rider_id=NULL,updated=? WHERE id=?", (t, i))
+        sql("INSERT INTO jobs VALUES(?,?)", (i, t))
+        record(i, "REDISPATCHED", "Restaurant confirmed food is still at pickup")
+        return order(i)
+
+
+def replay_dispatch(i):
+    with write():
+        o = order(i)
+        if (
+            o["status"] != "READY"
+            or o["rider_id"]
+            or not sql(
+                "DELETE FROM dispatch_faults WHERE order_id=? AND parked=1", (i,)
+            ).rowcount
+        ):
+            fail(409, "No parked dispatch job for this order")
+        sql("INSERT INTO jobs VALUES(?,?)", (i, now()))
+        record(i, "DISPATCH_RESUMED")
+        return o
+
+
+def attempt_dispatch(i, t):
+    o = order(i)
+    expired = sql(
+        "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",
+        (i, t),
+    )
+    if expired.rowcount:
+        record(i, "OFFER_EXPIRED")
+    if o["status"] != "READY" or o["rider_id"]:
+        sql("DELETE FROM jobs WHERE order_id=?", (i,))
+        return
+    radius, policy = dispatch_policy(o, t)
+    rider = nearest(o, t, radius)
+    due = now() + (30 if rider else 1)
+    if rider:
+        record(i, "OFFERED", policy)
+        sql("INSERT INTO offers VALUES(?,?,?,?,'open')", (uid(), i, rider, due))
+    # An empty rider pool is normal backpressure, not a worker failure.
+    sql("UPDATE jobs SET due=? WHERE order_id=?", (due, i))
 
 
 worker_state = {"last_pass": 0.0, "failures": 0}
+RETRY_SECONDS = (1, 2, 4)
 
 
-async def worker():
+def record_failure(i, kind):
+    # The failed transaction has rolled back. Store only an error class, never its message.
+    with write():
+        previous = one("SELECT attempts FROM dispatch_faults WHERE order_id=?", i)
+        attempts = (previous[0] if previous else 0) + 1
+        parked = attempts > len(RETRY_SECONDS)
+        sql(
+            "INSERT OR REPLACE INTO dispatch_faults VALUES(?,?,?,?,?)",
+            (i, attempts, now(), kind, parked),
+        )
+        if parked:
+            sql("DELETE FROM jobs WHERE order_id=?", (i,))
+            record(i, "DISPATCH_PAUSED", "Awaiting operator review")
+        else:
+            seconds = RETRY_SECONDS[attempts - 1]
+            sql("UPDATE jobs SET due=? WHERE order_id=?", (now() + seconds, i))
+            record(i, "DISPATCH_RETRY", f"Retry in {seconds}s")
+
+
+def dispatch(on_change):
+    # This service has one event loop and no await between claiming and processing a due job.
+    job = one("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 1", now())
+    if not job:
+        return False
+    i = job[0]
+    try:
+        with write():
+            attempt_dispatch(i, now())
+            recovered = sql(
+                "DELETE FROM dispatch_faults WHERE order_id=?", (i,)
+            ).rowcount
+            if recovered:
+                record(i, "DISPATCH_RECOVERED")
+    except sqlite3.OperationalError:
+        # Database availability failures belong to the worker, not to an individual order.
+        raise
+    except Exception as error:  # noqa: BLE001 - isolate individual jobs
+        worker_state["failures"] += 1
+        record_failure(i, type(error).__name__)
+        logging.getLogger(__name__).warning(
+            "Dispatch job failed (%s)", type(error).__name__
+        )
+        on_change(i)
+    else:
+        if recovered:
+            on_change(i)
+    return True
+
+
+async def worker(on_change):
     while True:
         try:
-            # Bound each burst to give HTTP and SSE tasks time on the event loop.
-            busy = True
             for _ in range(8):
-                if not dispatch():
-                    busy = False
+                if not dispatch(on_change):
+                    await_delay = 0.05
                     break
+            else:
+                await_delay = 0.003
             worker_state["last_pass"] = now()
-            await asyncio.sleep(0.003 if busy else 0.05)
+            await asyncio.sleep(await_delay)
         except Exception:
             worker_state["failures"] += 1
-            logging.getLogger(__name__).exception("Dispatch failed, retrying")
+            logging.getLogger(__name__).exception(
+                "Dispatch worker unavailable, retrying"
+            )
             await asyncio.sleep(1)
 
 
