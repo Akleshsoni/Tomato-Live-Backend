@@ -9,6 +9,7 @@ omit =
     simulate.py
     benchmark.py
     paced.py
+    verify_live.py
     build_roads.py
 
 [report]

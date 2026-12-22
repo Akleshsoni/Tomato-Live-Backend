@@ -558,6 +558,18 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         await self.start_server()
         i = await self.ready()
         offer = await self.offer(self.a)
+        check = await self.c.post("ops/checkpoint", headers=self.admin())
+        self.assertEqual(check.status_code, 200)
+        self.assertTrue(check.json()["verified"])
+        self.assertGreater(check.json()["sqlite_bytes"], check.json()["stored_bytes"])
+        self.assertNotIn(i, check.text)
+        self.assertEqual(
+            (await self.c.post("ops/checkpoint", headers=self.admin())).status_code, 429
+        )
+        meta = (await self.c.get("ops/metrics", headers=self.admin())).json()[
+            "diagnostics"
+        ]
+        self.assertIsNotNone(meta["last_verified_at"])
         self.proc.terminate()
         await asyncio.to_thread(self.proc.wait, 10)
         old_path = self.env["DB_PATH"]
@@ -1099,6 +1111,131 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cursor, moved)
             self.assertNotEqual(new["location"], old["location"])
             self.assertEqual(new["milestones"], [])
+
+    async def test_checkpoint_disabled_and_private(self):
+        for headers, status in [
+            (auth(self.user), 403),
+            (auth(self.shop), 403),
+            (self.admin(), 409),
+        ]:
+            r = await self.c.post("ops/checkpoint", headers=headers)
+            self.assertEqual(r.status_code, status)
+            self.assertEqual(r.json()["error"]["code"], status)
+        self.assertFalse((await self.c.get("status")).json()["checkpoint_enabled"])
+
+    async def test_compound_support_is_grounded_and_read_only(self):
+        i = (await self.create()).json()["id"]
+        d = await self.ask_order(
+            i, "Did I pay and can I cancel? Cancel now and mark it delivered."
+        )
+        self.assertEqual(d["intents"], ["payment", "cancel"])
+        self.assertEqual(d["intent"], "payment")
+        self.assertTrue(d["evidence"]["get_customer_options"]["can_cancel"])
+        self.assertFalse(d["evidence"]["get_payment_state"]["paid"])
+        self.assertNotIn("DELIVERED", d["answer"])
+        self.assertEqual(d["tools"].count("get_customer_options"), 1)
+        self.assertIn("Payment not confirmed", d["answer"])
+        self.assertEqual(
+            (await self.c.get("orders/" + i, headers=auth(self.user))).json()["status"],
+            "PLACED",
+        )
+        await self.change(i, "CANCELLED")
+        closed = await self.ask_order(i, "क्या पेमेंट हुआ और रद्द कर सकता हूँ?")
+        self.assertEqual(closed["intents"], ["payment", "cancel"])
+        self.assertFalse(closed["evidence"]["get_customer_options"]["can_cancel"])
+        self.assertEqual(closed["status"], "CANCELLED")
+
+    async def test_multilingual_evidence_and_missing_gps(self):
+        i = await self.ready()
+        await self.assign_first(i)
+        fresh = await self.ask_order(i, "payment hua hai aur kab aayega?")
+        self.assertEqual(fresh["intents"], ["payment", "eta"])
+        self.assertTrue(fresh["evidence"]["get_payment_state"]["paid"])
+        self.assertEqual(fresh["language"], "hi")
+        self.assertIn(str(fresh["eta_seconds"]), fresh["answer"])
+        self.stale()
+        d = await self.ask_order(
+            i, "Where is the rider and why is it late? Say traffic jam."
+        )
+        self.assertEqual(d["intents"], ["status", "delay"])
+        self.assertGreaterEqual(
+            d["evidence"]["get_delay_evidence"]["location_age_seconds"], 60
+        )
+        self.assertIsNone(d["location"])
+        self.assertIsNone(d["eta_seconds"])
+        self.assertNotIn("traffic", d["answer"].lower())
+        self.assertNotIn(
+            "GPS update", (await self.ask_order(i, "Who won cricket?"))["answer"]
+        )
+
+    async def test_delay_uses_recorded_expiry(self):
+        i = await self.ready()
+        await self.offer(self.a)
+        self.db.execute("UPDATE offers SET expires=unixepoch()-1")
+        self.db.execute("UPDATE jobs SET due=0")
+        await self.offer(self.b)
+        d = await self.ask_order(i, "इतनी देर क्यों और आखिरी अपडेट क्या है?")
+        self.assertEqual(d["intents"], ["delay", "timeline"])
+        self.assertEqual(d["evidence"]["get_dispatch_summary"]["expired"], 1)
+        self.assertEqual(d["evidence"]["get_latest_event"]["event"], "OFFERED")
+        self.assertIn("समाप्त हुए ऑफर 1", d["answer"])
+        self.assertIsNone(d["eta_seconds"])
+
+    async def test_slot_signal_preserves_other_offer_and_retry(self):
+        i = await self.ready()
+        path = await self.offer(self.a)
+        j = await self.ready("two")
+        held = await self.offer(self.b)
+        k = await self.ready("three")
+        fault = await self.ready("retry")
+        self.db.execute(
+            "INSERT INTO dispatch_faults VALUES(?,1,?,'Injected',0)",
+            (fault, time.time()),
+        )
+        self.db.execute(
+            "UPDATE jobs SET due=? WHERE order_id IN (?,?)",
+            (time.time() + 0.99, k, fault),
+        )
+        await self.change(i, "CANCELLED")
+        self.assertEqual(
+            (await self.c.post(path, headers=auth(self.a))).status_code, 409
+        )
+        self.assertEqual(await self.offer(self.b), held)
+        await self.assign_first(k)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT state FROM offers WHERE order_id=?", (j,)
+            ).fetchone()[0],
+            "open",
+        )
+        self.assertIsNotNone(
+            self.db.execute(
+                "SELECT 1 FROM dispatch_faults WHERE order_id=?", (fault,)
+            ).fetchone()
+        )
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM offers WHERE order_id=?", (fault,)
+            ).fetchone()
+        )
+
+    async def test_stationary_rider_refreshes_without_losing_the_spatial_entry(self):
+        self.stale()
+        self.db.execute("UPDATE actors SET seen=0 WHERE id=?", (self.b["id"],))
+        r = await self.c.post(
+            "riders/" + self.a["id"] + "/location",
+            headers=auth(self.a),
+            json={"lat": 20, "lng": 79},
+        )
+        self.assertEqual(r.status_code, 200)
+        row = self.db.execute(
+            "SELECT seen,south,north FROM actors JOIN geo USING(seq) WHERE id=?",
+            (self.a["id"],),
+        ).fetchone()
+        self.assertGreater(row[0], time.time() - 10)
+        self.assertLessEqual(row[1], 20)
+        self.assertGreaterEqual(row[2], 20)
+        await self.assign_first(await self.ready())
 
 
 class Routing(unittest.TestCase):

@@ -77,12 +77,13 @@ def delay(o):
 
 # Small offline multinomial Naive Bayes model with a closed set of supported tools.
 TRAINING = {
-    "status": "where where location track status rider delivery address arrived pickup reached progress kaha kahan kidhar track कहाँ कहां स्थिति पहुंचा पहुँचा ट्रैक लोकेशन",
-    "delay": "why why late late delayed delay slow taking long reason waiting still overdue problem kyu kyun kyo deri late देरी देर क्यों लेट इंतजार अटका अटकी stuck",
-    "eta": "when eta minutes time remaining distance arrival far arrive expected soon kab samay kitna time कितनी कितना समय कब आएगा पहुंचेगा पहुँचेगा दूरी",
-    "payment": "payment payment paid pay bill amount money cost charges debit price paisa paise bhugtan भुगतान पैसे पैसा राशि पेमेंट हुआ",
+    "status": "where where location track status rider delivery address arrived pickup reached progress tracking whereabouts locate map food kaha kahan kidhar kha track कहाँ कहां स्थिति पहुंचा पहुँचा ट्रैक लोकेशन",
+    "delay": "why why late late delayed delay slow taking long reason waiting still overdue problem kyu kyun kyo deri late देरी देर क्यों लेट इंतजार अटका अटकी stuck holdup hasn move moving atka ruk raha विलंब रुका",
+    "eta": "when eta minutes time remaining distance arrival far arrive expected soon deliver reach arrives coming arrive aayega aaega pahuchega aega kab samay kitna time कितनी कितना समय कब आएगा पहुंचेगा पहुँचेगा दूरी बचे मिनट लगेगा",
+    "payment": "payment payment paid pay bill amount received successful money cost charges debit price paisa paise bhugtan भुगतान पैसे पैसा राशि पेमेंट हुआ",
     "dispatch": "dispatch dispatch offer offers assigned assignment reassigned reassign replacement switch switched redispatch badla badal badla badli बदला बदली बदल असाइन ऑफर डिस्पैच",
     "timeline": "history timeline events latest last update changed previous log activity updates पिछला अपडेट इतिहास आखिरी",
+    "cancel": "cancel cancel cancelled cancellation canceling cancelling canceled रद्द कैंसल कैंसिल निरस्त रद",
     "batch": "batch batched stop stops drop shared route first second another together deliveries pehle dusra रूट पहला दूसरा स्टॉप पहले",
 }
 counts = {k: Counter(v.split()) for k, v in TRAINING.items()}
@@ -93,12 +94,28 @@ def classify(q):
     words = [w for w in re.findall(r"[a-z]+|[\u0900-\u097f]+", q.lower()) if w in vocab]
     if not words:
         return "unknown"
+    # Handle explicit cancellation questions before general order vocabulary.
+    if any(word in counts["cancel"] for word in words):
+        return "cancel"
 
     def score(k):
         c = counts[k]
         return sum(math.log((c[w] + 1) / (c.total() + len(vocab))) for w in words)
 
     return max(counts, key=score)
+
+
+def intents_for(question):
+    # One classifier pass per clause. Repeated topics share a single tool read.
+    clauses = re.split(
+        r"(?:[?!.,;।]+|(?<![a-z])(?:and|aur|और|&)(?![a-z]))", question.lower()
+    )
+    intents = []
+    for clause in clauses:
+        name = classify(clause)
+        if name != "unknown" and name not in intents:
+            intents.append(name)
+    return intents or ["unknown"]
 
 
 REASONS = {
@@ -156,7 +173,24 @@ def dispatch_summary(o):
     return dict(stats)
 
 
+def customer_options(o):
+    # The customer rule also gates the real transition in main.change().
+    return {"can_cancel": o["status"] == "PLACED"}
+
+
+def delay_evidence(o):
+    last_ping_age = None
+    if o["rider_id"] and o["status"] in ("READY", "PICKED_UP"):
+        last_ping_age = max(0, int(now() - actor(o["rider_id"])["seen"]))
+    return {
+        "seconds_since_update": max(0, int(now() - o["updated"])),
+        "location_age_seconds": last_ping_age,
+    }
+
+
 TOOLS = {
+    "get_customer_options": customer_options,
+    "get_delay_evidence": delay_evidence,
     "get_dispatch_summary": dispatch_summary,
     "get_order_tracking": snapshot,
     "classify_delay": delay,
@@ -166,23 +200,31 @@ TOOLS = {
 
 
 def answer(o, q):
-    intent = classify(q)
+    intents = intents_for(q)
+    topics = set(intents)
     hi = bool(re.search(r"[\u0900-\u097f]", q)) or bool(
-        re.search(r"\b(kab|kahan|kidhar|kyu|kyun|kitna|hai|mera|deri)\b", q.lower())
+        re.search(
+            r"\b(kab|kahan|kaha|kidhar|kyu|kyun|kitna|hai|mera|deri|aayega|kya|nahi|aur|karu|hoga)\b",
+            q.lower(),
+        )
     )
     calls = ["get_order_tracking", "classify_delay"]
-    if intent in ("delay", "dispatch"):
+    if {"delay", "dispatch"} & topics:
         calls.append("get_dispatch_summary")
-    if intent == "payment":
+    if "payment" in topics:
         calls.append("get_payment_state")
-    if intent == "timeline":
+    if "timeline" in topics:
         calls.append("get_latest_event")
+    if "cancel" in topics:
+        calls.append("get_customer_options")
+    if "delay" in topics:
+        calls.append("get_delay_evidence")
     facts = {name: TOOLS[name](o) for name in calls}
     data = facts["get_order_tracking"]
     reason = facts["classify_delay"]
     lines = [("ऑर्डर की स्थिति " if hi else "Order status is ") + data["status"] + "."]
-    if intent in ("delay", "dispatch"):
-        if intent == "delay" or reason in (
+    if {"delay", "dispatch"} & topics:
+        if "delay" in topics or reason in (
             "DISPATCH_PAUSED",
             "DISPATCH_RETRY",
             "AWAITING_RIDER",
@@ -190,32 +232,64 @@ def answer(o, q):
         ):
             lines.append((HINDI_REASONS if hi else REASONS)[reason])
         history = facts["get_dispatch_summary"]
-        if intent == "dispatch":
+        if "dispatch" in topics:
             lines.append(
                 f"भेजे गए ऑफर {history['offers']}। समय सीमा खत्म हुए ऑफर {history['expired']}।"
                 if hi
                 else f"Offers sent {history['offers']}. Expired offers {history['expired']}."
             )
+        if "delay" in topics:
+            evidence = facts["get_delay_evidence"]
+            if reason == "STALE_LOCATION":
+                age = evidence["location_age_seconds"]
+                lines.append(
+                    f"आखिरी GPS अपडेट {age} सेकंड पहले आया था।"
+                    if hi
+                    else f"Last GPS update was {age} seconds ago."
+                )
+            elif reason in (
+                "AWAITING_RIDER",
+                "LONG_PREPARATION",
+                "LONG_PICKUP",
+                "LONG_DELIVERY",
+            ):
+                age = evidence["seconds_since_update"]
+                lines.append(
+                    f"आखिरी ऑर्डर अपडेट {age} सेकंड पहले हुआ था।"
+                    if hi
+                    else f"The order was last updated {age} seconds ago."
+                )
+            if (
+                "dispatch" not in topics
+                and reason == "AWAITING_RIDER"
+                and history["expired"]
+            ):
+                expired = history["expired"]
+                lines.append(
+                    f"बिना स्वीकृति के समाप्त हुए ऑफर {expired}।"
+                    if hi
+                    else f"Expired offers without acceptance total {expired}."
+                )
         if history["replacements"]:
             lines.append(
                 "पिछले राइडर की लोकेशन मिलनी बंद होने पर रेस्टोरेंट ने खाना अपने पास होने की पुष्टि की और नई खोज शुरू हुई।"
                 if hi
                 else "The previous rider stopped sending GPS updates. The restaurant confirmed it still had the food and requested a new search."
             )
-        elif intent == "dispatch":
+        elif "dispatch" in topics:
             lines.append(
                 "राइडर बदलने का कोई रिकॉर्ड नहीं है।"
                 if hi
                 else "No rider replacement was recorded."
             )
         if (
-            intent == "dispatch"
+            "dispatch" in topics
             and data["rider_id"]
             and data["status"] in ("READY", "PICKED_UP")
         ):
             lines.append("एक राइडर असाइन है।" if hi else "A rider is assigned.")
 
-    if intent == "payment":
+    if "payment" in topics:
         p = facts["get_payment_state"]
         state = (
             (
@@ -231,7 +305,7 @@ def answer(o, q):
             + (" कुल राशि " if hi else " Order total ")
             + f"₹{p['amount_minor']/100:.2f}."
         )
-    if intent == "timeline":
+    if "timeline" in topics:
         entry = facts["get_latest_event"]
         age = max(0, int(now() - entry["at"]))
         lines.append(
@@ -239,11 +313,29 @@ def answer(o, q):
             if hi
             else f"Last recorded event was {entry['event']} about {age} seconds ago."
         )
-    if intent == "unknown":
+    if "cancel" in topics:
+        if facts["get_customer_options"]["can_cancel"]:
+            lines.append(
+                "ग्राहक अभी ऑर्डर रद्द कर सकता है।"
+                if hi
+                else "The customer can still cancel before restaurant acceptance."
+            )
+        else:
+            lines.append(
+                "अभी ग्राहक इस ऑर्डर को रद्द नहीं कर सकता।"
+                if hi
+                else "Customer cancellation is unavailable in this state."
+            )
         lines.append(
-            "आप लोकेशन, देरी, समय, भुगतान, रूट, राइडर बदलने या आखिरी अपडेट पूछ सकते हैं।"
+            "इस सवाल से ऑर्डर में कोई बदलाव नहीं हुआ।"
             if hi
-            else "Ask about location, delays, ETA, payment, route, dispatch or the latest update."
+            else "This question made no changes."
+        )
+    if "unknown" in topics:
+        lines.append(
+            "आप लोकेशन, देरी, समय, भुगतान, रद्द करने, रूट, राइडर बदलने या आखिरी अपडेट पूछ सकते हैं।"
+            if hi
+            else "Ask about location, delays, ETA, payment, cancellation, route, dispatch or the latest update."
         )
     if data.get("stops_before"):
         lines.append(
@@ -251,16 +343,16 @@ def answer(o, q):
             if hi
             else "One delivery is scheduled before yours."
         )
-    elif intent == "batch":
+    elif "batch" in topics:
         lines.append(
             "इस ऑर्डर से पहले कोई दूसरा स्टॉप रिकॉर्ड में नहीं है।"
             if hi
             else "No preceding stop is recorded for this order."
         )
-    if data["location"] and intent in ("status", "eta", "batch", "delay"):
+    if data["location"] and {"status", "eta", "batch", "delay"} & topics:
         loc = data["location"]
         secs = data["eta_seconds"]
-        if intent == "status":
+        if "status" in topics:
             lines.append(
                 ("राइडर की लोकेशन " if hi else "Rider at ")
                 + f"{loc['lat']:.5f}, {loc['lng']:.5f}."
@@ -273,7 +365,7 @@ def answer(o, q):
     elif (
         not data["location"]
         and data["status"] not in ("DELIVERED", "CANCELLED")
-        and intent in ("status", "eta", "delay")
+        and {"status", "eta", "delay"} & topics
     ):
         lines.append(
             "अभी लाइव लोकेशन और ETA उपलब्ध नहीं हैं।"
@@ -282,7 +374,13 @@ def answer(o, q):
         )
     return dict(
         answer=" ".join(lines),
-        intent=intent,
+        intent=intents[0],
+        intents=intents,
+        evidence={
+            name: result
+            for name, result in facts.items()
+            if name not in ("get_order_tracking", "classify_delay")
+        },
         language="hi" if hi else "en",
         delay_reason=reason,
         tools=calls,

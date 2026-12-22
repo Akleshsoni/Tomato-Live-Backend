@@ -94,6 +94,8 @@ class SupportReply(BaseModel):
     stops_before: int | None = None
     answer: str
     intent: str
+    intents: list[str]
+    evidence: dict[str, dict[str, str | int | float | bool | None]]
     delay_reason: str
     tools: list[str]
 
@@ -147,6 +149,13 @@ class ServiceStatus(BaseModel):
     checkpoint_enabled: bool
 
 
+class Checkpoint(BaseModel):
+    revision: int
+    sqlite_bytes: int
+    stored_bytes: int
+    verified: bool
+
+
 class Diagnostics(BaseModel):
     summary: ServiceStatus
     rate_limited_total: int
@@ -155,6 +164,7 @@ class Diagnostics(BaseModel):
     first_offer_p95_ms: float | None
     checkpoint_time: float | None
     checkpoint_failures: int
+    last_verified_at: float | None
 
 
 class Metrics(BaseModel):

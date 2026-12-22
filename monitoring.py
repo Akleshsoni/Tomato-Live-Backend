@@ -164,5 +164,6 @@ def diagnostics():
         "route_p95_ms": {name: percentile(values) for name, values in timings.items()},
         "first_offer_p95_ms": percentile(recent_offers(500)),
         "checkpoint_time": vault.last_success if vault else None,
+        "last_verified_at": vault.last_verified if vault else None,
         "checkpoint_failures": vault.failures if vault else 0,
     }

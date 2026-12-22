@@ -27,7 +27,10 @@ async def run_paced(url, n, secret):
             base_url=url + "/api/",
             timeout=15,
             trust_env=False,
-            limits=httpx.Limits(max_connections=40, max_keepalive_connections=40),
+            # Retire idle sockets before the 5s ping interval and server timeout.
+            limits=httpx.Limits(
+                max_connections=40, max_keepalive_connections=40, keepalive_expiry=2
+            ),
         ) as client,
         httpx.AsyncClient(
             base_url=url + "/api/",

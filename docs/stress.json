@@ -1,17 +1,17 @@
 {
-  "elapsed_seconds": 98.85,
+  "elapsed_seconds": 97.72,
   "delivered": 1000,
   "riders": 500,
   "duplicate_assignments": 0,
   "capacity_violations": 0,
   "peak_active": 2,
   "ready_to_first_offer_seconds": {
-    "p50": 0.038,
-    "p95": 0.06,
-    "max": 0.078
+    "p50": 0.003,
+    "p95": 0.007,
+    "max": 0.023
   },
-  "ready_to_accept_p95_seconds": 3.075,
-  "two_stop_routes": 154,
+  "ready_to_accept_p95_seconds": 2.887,
+  "two_stop_routes": 148,
   "restaurants": 5,
   "customers": 1000,
   "verified_streams": 1000,

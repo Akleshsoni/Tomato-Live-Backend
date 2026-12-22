@@ -1,15 +1,15 @@
 {
-  "elapsed_seconds": 9.0,
+  "elapsed_seconds": 10.02,
   "delivered": 300,
   "riders": 100,
   "duplicate_assignments": 0,
   "capacity_violations": 0,
   "peak_active": 2,
   "ready_to_first_offer_seconds": {
-    "p50": 0.04,
-    "p95": 3.11,
-    "max": 3.117
+    "p50": 0.001,
+    "p95": 3.113,
+    "max": 3.269
   },
-  "ready_to_accept_p95_seconds": 4.281,
-  "two_stop_routes": 73
+  "ready_to_accept_p95_seconds": 4.345,
+  "two_stop_routes": 67
 }

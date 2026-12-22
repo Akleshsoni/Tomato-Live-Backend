@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,order_id TEXT REFERENCES o
 CREATE UNIQUE INDEX IF NOT EXISTS exclusive_offer ON offers(order_id) WHERE state IN ('open','accepted');
 CREATE INDEX IF NOT EXISTS reservations ON offers(rider_id,state,expires);
 CREATE INDEX IF NOT EXISTS attempts ON offers(order_id,expires);
+CREATE INDEX IF NOT EXISTS by_candidate ON offers(order_id,rider_id,expires,state);
 CREATE INDEX IF NOT EXISTS by_shop ON orders(restaurant_id,status,rider_id);
 CREATE TABLE IF NOT EXISTS stops(
  order_id TEXT PRIMARY KEY REFERENCES orders(id), route_id TEXT NOT NULL,
@@ -114,11 +115,18 @@ def order(i):
 
 
 def ping(a, lat, lng):
-    sql("UPDATE actors SET lat=?,lng=?,seen=? WHERE id=?", (lat, lng, now(), a))
-    sql(
-        "INSERT OR REPLACE INTO geo VALUES(?,?,?,?,?)",
-        (actor(a)["seq"], lat, lat, lng, lng),
-    )
+    previous = actor(a)
+    t = now()
+    # Stationary riders still refresh the TTL. Avoid rewriting unchanged R-tree bounds.
+    if previous["seen"] and (previous["lat"], previous["lng"]) == (lat, lng):
+        sql("UPDATE actors SET seen=? WHERE id=?", (t, a))
+    else:
+        sql("UPDATE actors SET lat=?,lng=?,seen=? WHERE id=?", (lat, lng, t, a))
+        sql(
+            "INSERT OR REPLACE INTO geo VALUES(?,?,?,?,?)",
+            (previous["seq"], lat, lat, lng, lng),
+        )
+    return previous["seen"] <= t - 60
 
 
 def load(r):
@@ -236,6 +244,8 @@ def nearest(o, t, radius):
         d = km(x, y, r["lat"], r["lng"])
         if d <= radius and (best is None or d < best[0]):
             best = (d, r["id"])
+            if d == 0:
+                break  # No eligible point can improve on an exact match.
     return best and best[1]
 
 
@@ -377,17 +387,54 @@ def dispatch(on_change):
     return True
 
 
+# Signals are hints. Only durable rows determine what the worker may dispatch.
+wake = asyncio.Event()
+availability = asyncio.Event()
+
+
+def signal_dispatch(*, slot=False):
+    if slot:
+        availability.set()
+    wake.set()
+
+
+def advance_waiters():
+    # A new slot can help unreserved orders. Never shorten a live offer or error backoff.
+    # Limit speculative work when a distant rider comes online.
+    t = now()
+    sql(
+        """UPDATE jobs SET due=? WHERE order_id IN (
+        SELECT j.order_id FROM jobs j
+        WHERE j.due>? AND j.due<=?
+          AND NOT EXISTS(SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='open')
+          AND NOT EXISTS(SELECT 1 FROM dispatch_faults d WHERE d.order_id=j.order_id)
+        ORDER BY j.due LIMIT 32)""",
+        (t, t, t + 1),
+    )
+
+
 async def worker(on_change):
     while True:
         try:
+            # Clear before reading. A commit after the read sets the event for wait().
+            wake.clear()
+            if availability.is_set():
+                availability.clear()
+                advance_waiters()
             for _ in range(8):
                 if not dispatch(on_change):
-                    await_delay = 0.05
                     break
-            else:
-                await_delay = 0.003
             worker_state["last_pass"] = now()
-            await asyncio.sleep(await_delay)
+            due = one("SELECT min(due) FROM jobs")[0]
+            if due is not None and due <= now():
+                await asyncio.sleep(0.003)
+                continue
+            # Re-read at least once a second for liveness and missed signals.
+            wait = min(1.0, max(0, due - now())) if due is not None else 1.0
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=wait)
+            except TimeoutError:
+                pass
         except Exception:
             worker_state["failures"] += 1
             logging.getLogger(__name__).exception(

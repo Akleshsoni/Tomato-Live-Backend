@@ -62,3 +62,26 @@ jobs:
           curl -fsS http://127.0.0.1:8099/assets/race.js -o /dev/null
           curl -fsS http://127.0.0.1:8099/openapi.json -o /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8099/api/demo/race)" = 404
+      - name: Check Compose persistence across container replacement
+        run: |
+          set -eu
+          export COMPOSE_PROJECT_NAME="tomato-ci-${GITHUB_RUN_ID}"
+          umask 077
+          printf 'JWT_SECRET=%s\nWEBHOOK_SECRET=%s\nENABLE_EVAL=true\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+          trap 'docker compose down --volumes; rm -f .env' EXIT
+          docker compose up --build --wait --wait-timeout 90
+          .venv/bin/python - <<'PY'
+          import httpx, subprocess
+          with httpx.Client(base_url="http://127.0.0.1:8000/api/") as c:
+              actors = c.post("eval/actors", json={
+                  "customers": 1, "restaurants": 1, "riders": 0, "near": {"lat":21, "lng":79}
+              }).raise_for_status().json()
+              headers = {"Authorization":"Bearer "+actors["customers"][0]["token"]}
+              order = c.post("orders", headers={**headers, "Idempotency-Key":"compose"},
+                  json={"restaurant_id":actors["restaurants"][0]["id"],"total":250}).raise_for_status().json()
+          subprocess.run(["docker","compose","up","--force-recreate","--wait","--wait-timeout","90"],check=True)
+          with httpx.Client(base_url="http://127.0.0.1:8000/api/") as c:
+              assert c.get("orders/"+order["id"],headers=headers).raise_for_status().json() == order
+          print("Order and customer authentication survived container replacement")
+          PY
+          .venv/bin/python verify_live.py http://127.0.0.1:8000

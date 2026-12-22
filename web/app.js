@@ -257,6 +257,8 @@ async function ask(question) {
       get_latest_event: "Timeline",
       get_dispatch_summary: "Dispatch",
       get_payment_state: "Payment",
+      get_customer_options: "Cancellation policy",
+      get_delay_evidence: "Timing",
     };
     set(
       "#source",

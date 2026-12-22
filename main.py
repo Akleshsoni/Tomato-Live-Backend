@@ -34,6 +34,7 @@ from store import (
     record,
     replay_dispatch,
     rider_route,
+    signal_dispatch,
     sql,
     uid,
     vault,
@@ -73,7 +74,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Tomato Live",
-    version="1.4",
+    version="1.5",
     responses={
         422: {"model": schemas.ErrorResponse, "description": "Validation error"},
         "default": {
@@ -259,6 +260,8 @@ def create_actors(b, run=None):
                     entry["capacity"] = b.rider_capacity
                     ping(i, b.near.lat, b.near.lng)
                 group.append(entry)
+    if b.riders and not run:
+        signal_dispatch(slot=True)
     return result
 
 
@@ -452,6 +455,10 @@ async def change(id: str, b: Change, u: User):
                 sql("INSERT INTO jobs VALUES(?,?)", (id, now()))
         sql("UPDATE orders SET status=?,updated=? WHERE id=?", (s, now(), id))
         record(id, s)
+    if s == "READY":
+        signal_dispatch()
+    elif s == "DELIVERED" or (s == "CANCELLED" and o["status"] == "READY"):
+        signal_dispatch(slot=True)
     if not o["rider_id"] or s in ("DELIVERED", "CANCELLED"):
         notify(id)
     if o["rider_id"]:
@@ -477,6 +484,7 @@ async def redispatch(id: str, b: Redispatch, u: User):
     if not b.food_at_restaurant:
         fail(409, "Confirm that the food is at the restaurant")
     updated = confirm_redispatch(id, u["sub"], b.rider_id)
+    signal_dispatch(slot=True)
     notify(id)
     notify_rider(b.rider_id)
     return view(updated)
@@ -502,6 +510,7 @@ async def incidents(u: User):
 async def retry_dispatch(id: str, u: User):
     require(u, "admin")
     o = replay_dispatch(id)
+    signal_dispatch()
     notify(id)
     return view(o)
 
@@ -516,7 +525,9 @@ async def location(id: str, b: Point, u: User):
     require(u, "rider", id)
     limit("location", id, 1, 10)
     with write():
-        ping(id, b.lat, b.lng)
+        was_offline = ping(id, b.lat, b.lng)
+    if was_offline:
+        signal_dispatch(slot=True)
     notify_rider(id)
     return {"online": True}
 
@@ -633,11 +644,12 @@ class Ask(BaseModel):
 
 @app.post(
     "/api/support/ask",
-    summary="Ask about location, delay, ETA, payment, dispatch, route or latest event",
+    summary="Ask about location, delay, ETA, payment, cancellation, dispatch, route or latest event",
     response_model=schemas.SupportReply,
     tags=["Support"],
 )
 async def ask(b: Ask, u: User):
+    """Ask one or more questions separated by punctuation, and, aur or और. This is a read-only lookup. Evidence lists the results of extra tools used for the reply."""
     o = order(b.order_id)
     access(o, u)
     limit("support", u["sub"], 20, 2)
@@ -660,6 +672,24 @@ async def ops(u: User):
             "SELECT * FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY created LIMIT 500"
         )
     ]
+
+
+@app.post(
+    "/api/ops/checkpoint",
+    tags=["Operations"],
+    response_model=schemas.Checkpoint,
+    summary="Save and verify an encrypted checkpoint",
+)
+async def checkpoint(u: User):
+    """Admin only. Read back the committed checkpoint and open a disposable copy for SQLite checks."""
+    require(u, "admin")
+    if not vault:
+        fail(409, "Remote checkpoints disabled")
+    limit("checkpoint", "instance", 1, 1 / 30)
+    try:
+        return await vault.checkpoint(verify=True)
+    except Exception:  # noqa: BLE001 - keep connection errors out of the API
+        fail(503, "Checkpoint verification failed")
 
 
 @app.get(

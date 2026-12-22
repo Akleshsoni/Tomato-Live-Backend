@@ -8,6 +8,7 @@ import os
 import sqlite3
 import tempfile
 import time
+import zlib
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
@@ -32,6 +33,8 @@ class Vault:
         self.revision = 0
         self.last_success = None
         self.failures = 0
+        self.last_verified = None
+        self.lock = asyncio.Lock()
 
     def connect(self):
         import psycopg
@@ -41,25 +44,32 @@ class Vault:
             self.url,
             connect_timeout=6,
             sslmode="disable" if local else "verify-full",
-            **({} if local else {"sslrootcert": "system"})
+            **({} if local else {"sslrootcert": "system"}),
         )
 
-    def restore(self):
+    def read_remote(self):
         with self.connect() as pg:
             pg.execute("""CREATE TABLE IF NOT EXISTS tomato_checkpoint (
                id INTEGER PRIMARY KEY CHECK(id=1),revision BIGINT NOT NULL, payload BYTEA NOT NULL,
                saved_at TIMESTAMPTZ DEFAULT NOW())""")
-            row = pg.execute(
+            pg.execute("ALTER TABLE tomato_checkpoint ENABLE ROW LEVEL SECURITY")
+            return pg.execute(
                 "SELECT revision,payload,extract(epoch from saved_at) FROM tomato_checkpoint WHERE id=1"
             ).fetchone()
-        if not row:
-            return
-        self.revision, encrypted, saved = row
-        raw = self.cipher.decrypt(bytes(encrypted))
-        self.last_success = float(saved)
-        # Never replace a surviving database. This supports in-place process restarts.
-        if self.path.exists():
-            return
+
+    def decode(self, encrypted):
+        data = self.cipher.decrypt(bytes(encrypted))
+        # v1.4 checkpoints contain SQLite directly. New checkpoints compress before encryption.
+        if data.startswith(b"TZ1"):
+            inflater = zlib.decompressobj()
+            data = inflater.decompress(data[3:], MAX_BYTES + 1)
+            if not inflater.eof or inflater.unused_data or len(data) > MAX_BYTES:
+                raise RuntimeError("Invalid compressed snapshot")
+        if not data.startswith(b"SQLite format 3\0"):
+            raise RuntimeError("Invalid recovery snapshot")
+        return data
+
+    def validate(self, raw, *, install):
         with tempfile.TemporaryDirectory(dir=self.path.parent) as folder:
             file = Path(folder) / "restore.db"
             file.write_bytes(raw)
@@ -69,10 +79,28 @@ class Vault:
                     or src.execute("PRAGMA foreign_key_check").fetchone()
                 ):
                     raise RuntimeError("Invalid recovery snapshot")
-                src.execute("SELECT id FROM orders LIMIT 1")
-            os.replace(file, self.path)
+                for table in (
+                    "orders",
+                    "jobs",
+                    "actors",
+                    "payments",
+                    "offers",
+                    "history",
+                ):
+                    src.execute(f"SELECT 1 FROM {table} LIMIT 1")
+            if install and not self.path.exists():
+                os.replace(file, self.path)
 
-    def save(self):
+    def restore(self):
+        row = self.read_remote()
+        if row:
+            revision, encrypted, saved = row
+            self.validate(self.decode(encrypted), install=True)
+            self.revision = revision
+            self.last_success = float(saved)
+            self.last_verified = time.time()
+
+    def save(self, verify=False):
         # A dedicated connection makes WAL-consistent copies outside the API thread.
         with closing(sqlite3.connect(self.path)) as src, closing(
             sqlite3.connect(":memory:")
@@ -85,7 +113,9 @@ class Vault:
                 raise RuntimeError("Checkpoint size limit reached")
             src.backup(tmp, pages=128)
             raw = tmp.serialize()
-        encrypted = self.cipher.encrypt(raw)
+        if len(raw) > MAX_BYTES:
+            raise RuntimeError("Checkpoint size limit reached")
+        encrypted = self.cipher.encrypt(b"TZ1" + zlib.compress(raw, level=3))
         with self.connect() as pg:
             row = pg.execute(
                 """INSERT INTO tomato_checkpoint(id,revision,payload) VALUES(1,1,%s)
@@ -98,6 +128,29 @@ class Vault:
                 raise RuntimeError("A newer checkpoint already exists")
         self.revision = row[0]
         self.last_success = time.time()
+        if verify:
+            row = self.read_remote()
+            if not row or row[0] != self.revision or bytes(row[1]) != encrypted:
+                raise RuntimeError("Checkpoint verification mismatch")
+            self.validate(self.decode(row[1]), install=False)
+            self.last_verified = time.time()
+        return {
+            "revision": self.revision,
+            "sqlite_bytes": len(raw),
+            "stored_bytes": len(encrypted),
+            "verified": verify,
+        }
+
+    async def checkpoint(self, *, verify=False):
+        # The timer and any operator verification share the same write sequence.
+        async with self.lock:
+            try:
+                return await asyncio.to_thread(
+                    self.save, verify or self.last_verified is None
+                )
+            except Exception:
+                self.failures += 1
+                raise
 
 
 def configure():
@@ -118,16 +171,17 @@ async def checkpoint_loop(db, instance, stop):
     last_changes = -1
     while True:
         try:
-            await asyncio.wait_for(stop.wait(), 30)
+            await asyncio.wait_for(
+                stop.wait(), 3 if last_changes == -1 and not instance.failures else 30
+            )
         except TimeoutError:
             pass
         changes = db.total_changes
         if changes != last_changes:
             try:
-                await asyncio.to_thread(instance.save)
+                await instance.checkpoint()
                 last_changes = changes
             except Exception as error:  # noqa: BLE001 - keep retries alive
-                instance.failures += 1
                 log.warning("Checkpoint failed (%s)", type(error).__name__)
         if stop.is_set():
             break

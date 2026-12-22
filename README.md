@@ -94,7 +94,7 @@ flowchart TD
 | M4 · Dispatch | Outstanding offers reserve capacity. Acceptance rechecks expiry, rider availability and the current assignment under a write lock. |
 | M5 · Tracking | Server-sent events (SSE) deliver updated status, coordinates and ETA. Stale coordinates and ETA return as `null`. |
 | M6 · Payments | HMAC-SHA256 verification over the raw request body, timestamp checks, amount validation and replay protection. |
-| M7 · Support | An offline Naive Bayes model selects among seven intents. Five read-only tools supply order facts and classify delays. Hindi, English and common Hinglish phrases are supported. |
+| M7 · Support | A local classifier covers eight topics. Seven read-only tools answer compound questions, return evidence and classify delays. Hindi, English and common Hinglish phrases are supported. |
 | G1 and G2 · Testing | HTTP integration tests and a simulator with 100 moving riders and 200 orders by default. |
 | Bonus · Route batching | Two compatible orders share a pickup and ordered drop-offs. The planner checks the detour and adjusts the second ETA. |
 | Bonus · Surge | Search expands from 5 to 10 km when the restaurant has at least 10 ready orders awaiting assignment or an order waits 15 seconds. |
@@ -118,15 +118,15 @@ On the v1.2 deployment, the two-order demo reached `DELIVERED` on both streams. 
 
 ## Benchmark results
 
-| Local burst · 21 December 2026 | Result |
+| Local burst · 22 December 2026 | Result |
 | --- | ---: |
 | Orders delivered / riders | 300 / 100 |
-| Elapsed time | 9.00 s |
+| Elapsed time | 10.02 s |
 | Duplicate assignments / capacity violations | 0 / 0 |
 | Peak active orders per rider | 2 |
-| Two-stop routes recorded | 73 |
-| Ready to first offer · median / p95 | 0.040 s / 3.110 s |
-| Ready to acceptance · p95 | 4.281 s |
+| Two-stop routes recorded | 67 |
+| Ready to first offer · median / p95 | 0.001 s / 3.113 s |
+| Ready to acceptance · p95 | 4.345 s |
 
 [Raw results](docs/benchmark.json) · [Reproduce the test](benchmark.py)
 
@@ -134,32 +134,34 @@ This local run used one restaurant, one customer, co-located destinations and tw
 
 ### Paced traffic with one tracking subscription per order
 
-The [v1.4 paced run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
+The [v1.5 paced run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
 
 | Local measurement | Result |
 | --- | ---: |
 | Deliveries completed / customer streams verified | 300 / 300 |
-| Total time including pacing | 114.97 s |
-| Ready to first offer · p95 | 0.051 s |
-| Ready to acceptance · p95 | 0.777 s |
+| Total time including pacing | 115.01 s |
+| Ready to first offer · p95 | 0.002 s |
+| Ready to acceptance · p95 | 0.588 s |
 | Duplicate assignments / capacity violations | 0 / 0 |
+
+The [v1.4 paced run](docs/previous-paced.json) measured 51 ms p95 from READY to first offer. v1.5 signals the worker after commit, removing most of the wait for a polling tick. These are individual local measurements. Full capacity still dominates tail latency in the burst above.
 
 [The test driver](paced.py) checks the order and rider on every stream, a non-null ETA before pickup, a pickup event and a terminal delivery with no ETA. The 300 streams are spread over the run. This measures local HTTP behavior under a specific workload. Public network latency, cold starts and the competition's workload can change the results.
 
 ### Stress test with 500 moving riders
 
-The [v1.4 stress run](docs/stress.json) completed 1,000 synthetic orders for 1,000 customers across five restaurants in **98.85 seconds** on a local server. The driver sent 20 waves of 50 orders spaced 4.8 seconds apart. It checked a separate SSE stream for each delivery and audited the committed database at the end.
+The [v1.5 stress run](docs/stress.json) completed 1,000 synthetic orders for 1,000 customers across five restaurants in **97.72 seconds** on a local server. The driver sent 20 waves of 50 orders spaced 4.8 seconds apart. It checked a separate SSE stream for each delivery and audited the committed database at the end.
 
 | Local measurement | Result |
 | --- | ---: |
 | Completed orders / verified streams | 1,000 / 1,000 |
 | Duplicate assignments / capacity violations | 0 / 0 |
 | Peak active deliveries per rider | 2 |
-| Two-stop routes | 154 |
-| READY to first offer, median / p95 | 38 ms / 60 ms |
-| READY to rider acceptance, p95 | 3.075 s |
+| Two-stop routes | 148 |
+| READY to first offer, median / p95 | 3 ms / 7 ms |
+| READY to rider acceptance, p95 | 2.887 s |
 
-The first attempt exhausted the simulator's HTTP connection pool. The revised driver gives long-lived tracking streams a separate pool and limits concurrent short requests. Polling hundreds of riders contributes to acceptance time. The burst figures are a v1.2 baseline. These tests do not measure traffic on the shared public host.
+The first attempt exhausted the simulator's HTTP connection pool. The revised driver gives long-lived tracking streams a separate pool and limits concurrent short requests. Polling hundreds of riders contributes to acceptance time. An earlier paced run lost a connection during a five-second ping. The short-request pool now retires idle connections after two seconds to avoid reusing a socket near the server timeout. These tests do not measure traffic on the shared public host.
 
 ## Run the project
 
@@ -320,6 +322,8 @@ Call `POST /api/support/ask` with the order owner's token. Admins and scoped dem
 }
 ```
 
+Try “Did I pay and can I cancel?” or “मेरा पेमेंट हुआ और ऑर्डर कब आएगा?” The response keeps `intent` for the first topic, lists unique topics in `intents` and supplies `evidence` keyed by extra tool name. A delay reply can include time since the last GPS ping and the count of expired offers. Cancellation advice checks the customer's current eligibility. Asking never changes the order.
+
 Admins can review the 500 oldest open orders and their delay signals at `GET /api/ops/delays`. API errors follow the format `{"error":{"code":409,"message":"..."}}`.
 
 ### 5. Inspect a decision
@@ -331,6 +335,7 @@ Admins can review the 500 oldest open orders and their delay signals at `GET /ap
 | `GET /api/status` | Public | First-offer times, API p95, worker heartbeat, queue counters, alerts and checkpoint flag |
 | `GET /api/ops/incidents` | Admin | Up to 100 failed dispatches and 100 active deliveries without fresh GPS. No contact details or coordinates. |
 | `POST /api/ops/dispatch/{id}/retry` | Admin | After correcting an error, replay a paused dispatch once. An empty body is sufficient. |
+| `POST /api/ops/checkpoint` | Admin | Save an encrypted remote copy and verify it in a disposable directory. Limited to one request per 30 seconds. |
 | `GET /api/ops/metrics` | Admin | Queue, offers, orders, streams, surge and batch counts plus per-route p95, first-offer timing and recovery diagnostics |
 | `POST /api/demo/race` | Evaluation mode | Creates an isolated synthetic order and a 90-second token for its offer test |
 | `GET /api/demo/race/result` | Test token | Reads committed counters for the order in the token |
@@ -348,7 +353,7 @@ The suite includes concurrent order and payment requests, a race between 20 acce
 
 One additional test, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposable, empty loopback PostgreSQL database. It restarts the app on a fresh path, checks the original order, pending offer and token, and exercises wrong-key and stale-write handling. The test leaves its checkpoint table in that test database. Never use a production database for this check.
 
-All **37 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **94.0%** across the API and worker modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
+All **45 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **94.1%** across the API and worker modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
 
 ```bash
 # Optional coverage run on Linux with TEST_PG pointing to a fresh disposable database
@@ -359,7 +364,7 @@ python -m coverage combine
 python -m coverage report --fail-under=90
 ```
 
-[GitHub Actions](.github/workflows/verify.yml) runs the suite, audits the 300-order simulation and smoke-tests the Docker image on changes to main and pull requests.
+[GitHub Actions](.github/workflows/verify.yml) runs the suite, audits the 300-order simulation and smoke-tests the Docker image on changes to main and pull requests. A Compose check replaces the container and reads the same order using its original token.
 
 Choose a workload below to start a temporary local server, send orders, then verify the committed history and database integrity. The first two use 300 orders. The stress run uses 1,000. It uses temporary credentials and removes its own test database on exit.
 
@@ -381,7 +386,17 @@ python simulate.py --orders 300
 
 Use an isolated instance you control. Start with an empty database for each run or allow 60 seconds for old riders to go offline.
 
+### Bounded live check
+
+On an evaluation service you operate with `ENABLE_EVAL=true`, run `python verify_live.py https://YOUR-SERVICE`. This creates four independent two-order demos. It verifies eight SSE streams, changing coordinates, road ETAs, one assignment per order and a complete timeline. The reported offer and assignment timings use server-recorded milestones. Time to the first frame also includes the network and demo setup. The script prints aggregate measurements without bearer tokens or identifiers.
+
 ## Deployment
+
+### Local persistence at no additional service cost
+
+Fill the secrets in a private `.env` as above. Run `docker compose up --build -d --wait` and open [the local API](http://localhost:8000/docs). Compose uses a Docker-managed `orders` volume at `/data`. Replacing the container retains the file. `docker compose down` stops the service and keeps the volume. Deleting the volume or losing this machine removes the only local copy. This setup binds to localhost.
+
+### Single Docker container
 
 For Docker, set `DB_PATH=/data/tomato.db` in your local `.env` file.
 
@@ -390,7 +405,7 @@ docker build -t tomato .
 docker run --env-file .env -p 8000:8000 -v tomato-data:/data tomato
 ```
 
-Use [health](https://tomato-live-backend.onrender.com/health) to check the database and dispatch worker and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Local restart tests retain the database file. Hosted persistence, continuous uptime and hosted load performance remain unverified.
+Use [health](https://tomato-live-backend.onrender.com/health) to check the database and dispatch worker and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Local restart tests retain the database file. Continuous uptime, hosted persistence and the full competition load remain unverified.
 
 > [!IMPORTANT]
 > The free Render instance can sleep and its local SQLite data can disappear on restart or redeployment. For continuous evaluation through 31 January 2027, use one always-on replica with a persistent volume mounted at `/data`, writable by UID 10001. Keep HTTPS and streaming enabled, disable proxy buffering and use the host-provided `PORT`.
@@ -399,9 +414,11 @@ Use [health](https://tomato-live-backend.onrender.com/health) to check the datab
 
 A writable persistent volume is the simplest way to retain SQLite. For a small demo with ephemeral storage, an optional recovery path saves encrypted snapshots to a separate PostgreSQL database. This option is disabled by default. [View the running configuration flag](https://tomato-live-backend.onrender.com/api/status) in `checkpoint_enabled`. An enabled flag alone does not prove a successful save.
 
-1. Use one isolated database per environment and a role allowed to create and update the checkpoint table. Configure its URL as `RECOVERY_DATABASE_URL` in the host's secret settings. Use a trusted TLS certificate for remote connections.
+1. Use an isolated PostgreSQL database per environment and a role that owns the checkpoint table. The app enables row-level security on this table. Keep it outside any publicly exposed API. Configure its URL as `RECOVERY_DATABASE_URL` in the host's secret settings. Use a trusted TLS certificate for remote connections.
 2. Generate a separate key once with `python -c "import secrets; print(secrets.token_hex(32))"`. Keep `RECOVERY_KEY` and `JWT_SECRET` stable and outside the repository. Retain them securely for recovery.
 3. Start one instance. Create a test order, wait for a successful checkpoint and check `diagnostics.checkpoint_time` through the admin metrics endpoint. Rehearse restore with a disposable instance and the original instance stopped. See [failure cases](ARCHITECTURE.md#recovery-boundaries).
+
+For a manual check call `POST /api/ops/checkpoint` with an admin bearer token. On success it returns `verified`, `revision`, `sqlite_bytes` and `stored_bytes`. The service reads the encrypted bytes back, checks the revision, decrypts a temporary copy and runs database consistency checks. The live file stays in place. Disabled storage returns 409. Verification failure returns 503. Check `diagnostics.last_verified_at` for the latest successful verification.
 
 The test restores a local deployment. The live service needs separate storage configuration. Periodic snapshots cannot guarantee zero data loss or keep the service awake.
 
@@ -428,7 +445,7 @@ The test restores a local deployment. The live service needs separate storage co
 - Road estimates cover central Nagpur and use static speeds. The next step is to measure errors against real journeys and add traffic data.
 - The planner pairs at most two ready orders with the same pickup. Their stop order is advisory. Cross-restaurant optimization remains future work.
 - SQLite serializes writes. A multi-instance deployment would need coordinated locking and shared event delivery.
-- Support has a small curated vocabulary and handles one primary intent per question. The classifier uses recorded signals and cannot establish an unobserved cause such as traffic.
+- Support uses a small curated vocabulary. Mixed questions work best with punctuation or explicit conjunctions such as “and”, “aur” or “और”. The classifier uses recorded signals and cannot establish an unobserved cause such as traffic.
 - The evaluation API accepts mock prices. A commercial deployment would need server-side pricing and refund handling.
 
 ## AI usage log
@@ -443,5 +460,6 @@ The test restores a local deployment. The live service needs separate storage co
 | 21 Dec 2026 | OpenAI Codex | Rechecked the public order lifecycle and two-stop tracking, added the paced workload, recorded local measurements and adjusted the Docker readiness check to tolerate startup connection resets. |
 | 21 Dec 2026 | OpenAI Codex | Implemented restaurant-confirmed reassignment, isolated dispatch retries, an admin incident list, order-specific dispatch explanations, operational charts, coverage checks and the 1,000-order simulator. Tested race conditions, stale GPS, fault recovery and desktop and mobile layouts. |
 | 21 Dec 2026 | OpenAI Codex | Added the live offer race, database assignment guard, resumable tracking and seven integration tests. Checked the desktop and mobile demo, ran the test suite with a disposable PostgreSQL instance and audited local dispatch workloads. |
+| 21–22 Dec 2026 | OpenAI Codex | Implemented after-commit worker notifications, stationary GPS updates, compound support questions, checkpoint verification, local Compose persistence and an eight-stream live check. Added regression tests and compared local workload measurements. |
 
 The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).

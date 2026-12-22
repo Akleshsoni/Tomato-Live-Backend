@@ -157,7 +157,9 @@ sequenceDiagram
 
 The API compares server time to `expires` inside the transaction. Even if the worker is late, acceptance at or after the deadline fails. For 30 seconds after expiry the search skips that rider for this order. If nobody qualifies, the worker schedules a retry one second later.
 
-The worker handles up to eight due jobs per pass and yields for 3 ms after a full pass. When the queue has no more due work it sleeps for 50 ms. Jobs survive process restarts when the database file survives. If an assigned rider stops sending pings, the order stays assigned and tracking becomes unavailable.
+The worker reads up to eight due jobs per pass. If a backlog remains, it yields for 3 ms. An idle worker sleeps until the next deadline, an event or a one-second fallback. The event is cleared before reading the queue. A concurrent notification arriving after this read wakes the next wait. Only the committed row determines which job is eligible.
+
+READY, confirmed reassignment and operator retries signal the worker after commit. When capacity opens or a rider comes back online, the worker can advance up to 32 waiting searches from the next second. It excludes open offers and jobs in error backoff. The limit bounds extra work for a rider who might be far from the waiting orders. Jobs survive process restarts when the database file survives. If an assigned rider stops sending pings, the order stays assigned and tracking becomes unavailable.
 
 ### Recovering a delivery
 
@@ -195,7 +197,7 @@ The route ID and positions are saved during acceptance. The assigned rider can i
 
 ## Rider locations
 
-Each five-second ping replaces the rider's current coordinates and updates one R-tree entry. A hundred riders at that cadence average 20 pings per second. Storage for locations grows with the number of riders, independent of the number of pings.
+Each five-second ping refreshes the rider's timestamp. The first fix and subsequent moves update one R-tree entry. An unchanged position skips the spatial write and still refreshes availability. A hundred riders at that cadence average 20 pings per second. Storage for locations grows with the number of riders, independent of the number of pings.
 
 1. Use the R-tree to find riders in a bounding box around the restaurant.
 2. Exclude riders silent for 60 seconds, those without capacity and recently expired candidates for the same order.
@@ -234,9 +236,9 @@ Rider selection and the batch detour check still use geographic distance. The ro
 
 ### Support and delay classification
 
-After access checks, a local multinomial Naive Bayes classifier scores recognized words against seven curated vocabularies with add-one smoothing. The intents are status, delay, ETA, payment, timeline, dispatch and batch. Devanagari or recognized Hinglish phrases select Hindi replies. Unknown words alone trigger a list of supported topics. This small model can misclassify mixed or ambiguous questions.
+After access checks, the service splits a question at punctuation or conjunctions in English, Hindi and Hinglish. A local multinomial Naive Bayes classifier scores recognized words per clause with add-one smoothing. The eight topics are status, delay, ETA, payment, timeline, dispatch, batch and cancellation. Explicit cancellation words take priority within a clause. Repeated topics share one tool result per request. Devanagari or recognized Hinglish phrases select Hindi replies. Unknown words alone trigger a list of supported topics. This small model can misclassify mixed or ambiguous questions.
 
-Each reply calls `get_order_tracking` and `classify_delay`. Delay and dispatch questions use `get_dispatch_summary` to count offers, expirations and confirmed replacements without identifying earlier riders. Payment and timeline questions also call `get_payment_state` or `get_latest_event`. Only these read-only functions supply facts. The API reports their names. No prompt can invoke a write operation or supply a different order through the question. The tracking tool shares its snapshot with SSE. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
+Each reply calls `get_order_tracking` and `classify_delay`. Delay and dispatch questions use `get_dispatch_summary` to count offers, expirations and confirmed replacements without identifying earlier riders. Payment and timeline questions also call `get_payment_state` or `get_latest_event`. Only these read-only functions supply facts. The API reports their names. `get_customer_options` checks whether a customer can cancel a PLACED order. `get_delay_evidence` calculates elapsed seconds from recorded order and rider timestamps. The `evidence` object contains the results for the additional tools used. No GPS age is reported after delivery. No prompt can invoke a write operation or supply a different order through the question. The tracking tool shares its snapshot with SSE. In the hosted check, the support answer reported the same 101-second ETA as snapshot 3.
 
 The admin view at `GET /api/ops/delays` returns up to 500 open orders. Signals include pending payment, restaurant acceptance, rider availability and stale GPS. Preparation over 15 minutes, pickup over 10 minutes after assignment and delivery over 30 minutes trigger duration flags. The service has no traffic or incident feed, so it cannot infer the underlying cause.
 
@@ -266,9 +268,11 @@ The service returns an `X-Request-ID` response header. The middleware times resp
 
 ### Recovery boundaries
 
-SQLite is authoritative while the single worker runs. If enabled, a background thread creates a consistent SQLite backup after changes at 30-second intervals and on graceful shutdown. It encrypts the bytes with Fernet and writes one revisioned row in a dedicated PostgreSQL database. Remote connections require certificate verification. A conditional update rejects a stale revision. A lost response after commit can require a restart to reload the revision.
+SQLite is authoritative while the single worker runs. With remote recovery enabled, the first scheduled checkpoint runs after three seconds. A background thread backs up changes at 30-second intervals thereafter and on graceful shutdown. It compresses the snapshot, encrypts the bytes with Fernet and writes one revisioned row in a dedicated PostgreSQL database. Remote connections require certificate verification. A conditional update rejects a stale revision. A lost response after commit can require a restart to reload the revision.
 
-On startup the service checks the checkpoint before initializing tables. A missing local file is restored by decrypting, validating SQLite integrity, foreign keys and the orders table, then atomically renaming a temporary file. A surviving file takes precedence. Startup fails if configured storage is unreachable or the key is wrong. Keep the original file and storage paired, stop the first instance before moving and never run concurrent writers. This is a recovery aid for small demos. The single row offers no historical rollback, the size limit is 16 MiB and a crash can lose all updates since the last successful save. The admin view reports failures and checkpoint time. Regular tested backups and a persistent primary remain necessary for production.
+The first remote save on an empty store and operator-requested saves read back the committed payload, compare revision and bytes and validate a disposable database. A single async lock serializes the timer and admin command. Only the operator can request this check. Verification records a timestamp distinct from the last successful upload. An ordinary scheduled upload can be newer than the last verified revision.
+
+On startup the service checks the checkpoint before initializing tables. It accepts both the original encrypted SQLite image and the newer compressed format. Decompression is bounded by the snapshot limit. A missing local file is restored by decrypting, validating SQLite integrity, foreign keys and the orders table, then atomically renaming a temporary file. A surviving file takes precedence. Startup fails if configured storage is unreachable or the key is wrong. Keep the original file and storage paired, stop the first instance before moving and never run concurrent writers. This is a recovery aid for small demos. The single row offers no historical rollback, the size limit is 16 MiB and a crash can lose all updates since the last successful save. The admin view reports failures and checkpoint time. Regular tested backups and a persistent primary remain necessary for production.
 
 ## Trade-offs
 
