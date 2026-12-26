@@ -33,8 +33,18 @@ class Vault:
         self.revision = 0
         self.last_success = None
         self.failures = 0
+        self.last_attempt_failed = False
+        self.verified_revision = None
         self.last_verified = None
         self.lock = asyncio.Lock()
+
+    @property
+    def state(self):
+        if self.last_attempt_failed:
+            return "error"
+        if not self.revision:
+            return "pending"
+        return "verified" if self.verified_revision == self.revision else "saved"
 
     def connect(self):
         import psycopg
@@ -47,12 +57,22 @@ class Vault:
             **({} if local else {"sslrootcert": "system"}),
         )
 
-    def read_remote(self):
-        with self.connect() as pg:
+    def read_remote(self, *, dry_run=False):
+        with self.connect() as pg, pg.transaction(force_rollback=dry_run):
+            pg.execute("SET LOCAL lock_timeout = '4s'")
+            pg.execute("SET LOCAL statement_timeout = '15s'")
             pg.execute("""CREATE TABLE IF NOT EXISTS tomato_checkpoint (
                id INTEGER PRIMARY KEY CHECK(id=1),revision BIGINT NOT NULL, payload BYTEA NOT NULL,
                saved_at TIMESTAMPTZ DEFAULT NOW())""")
             pg.execute("ALTER TABLE tomato_checkpoint ENABLE ROW LEVEL SECURITY")
+            if dry_run:
+                # Plan the two write paths without changing existing rows or running triggers.
+                pg.execute(
+                    "EXPLAIN INSERT INTO tomato_checkpoint VALUES(1, 1, ''::bytea, now())"
+                )
+                pg.execute(
+                    "EXPLAIN UPDATE tomato_checkpoint SET revision=revision+1, payload=''::bytea, saved_at=now() WHERE id=1"
+                )
             return pg.execute(
                 "SELECT revision,payload,extract(epoch from saved_at) FROM tomato_checkpoint WHERE id=1"
             ).fetchone()
@@ -99,6 +119,7 @@ class Vault:
             self.revision = revision
             self.last_success = float(saved)
             self.last_verified = time.time()
+            self.verified_revision = revision
 
     def save(self, verify=False):
         # A dedicated connection makes WAL-consistent copies outside the API thread.
@@ -134,6 +155,7 @@ class Vault:
                 raise RuntimeError("Checkpoint verification mismatch")
             self.validate(self.decode(row[1]), install=False)
             self.last_verified = time.time()
+            self.verified_revision = self.revision
         return {
             "revision": self.revision,
             "sqlite_bytes": len(raw),
@@ -145,12 +167,16 @@ class Vault:
         # The timer and any operator verification share the same write sequence.
         async with self.lock:
             try:
-                return await asyncio.to_thread(
-                    self.save, verify or self.last_verified is None
+                result = await asyncio.to_thread(
+                    self.save,
+                    verify or self.last_verified is None or self.last_attempt_failed,
                 )
             except Exception:
                 self.failures += 1
+                self.last_attempt_failed = True
                 raise
+            self.last_attempt_failed = False
+            return result
 
 
 def configure():
@@ -177,9 +203,9 @@ async def checkpoint_loop(db, instance, stop):
         except TimeoutError:
             pass
         changes = db.total_changes
-        if changes != last_changes:
+        if changes != last_changes or instance.last_attempt_failed:
             try:
-                await instance.checkpoint()
+                await instance.checkpoint(verify=last_changes == -1)
                 last_changes = changes
             except Exception as error:  # noqa: BLE001 - keep retries alive
                 log.warning("Checkpoint failed (%s)", type(error).__name__)

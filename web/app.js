@@ -323,6 +323,13 @@ async function refresh() {
       "#advisory",
       [
         ...data.alerts,
+        {
+          disabled: "Remote backups off",
+          pending: "Waiting for the first backup",
+          saved: "Latest backup saved · Not read back",
+          verified: "Latest backup saved and verified",
+          error: "Check remote storage",
+        }[data.checkpoint_state] || "Backup status unavailable",
         "Last " + data.sample_count + " API responses · " + new Date().toLocaleTimeString("en-GB"),
       ].join(" · "),
     );

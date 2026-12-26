@@ -189,6 +189,86 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             await self.change(i, "CANCELLED")
             self.assertEqual((await read())["status"], "CANCELLED")
 
+    async def test_silence_releases_an_unclaimed_offer_before_30_seconds(self):
+        # Start at second 59. No changes to the queue or offer clock.
+        seen = time.time() - 59
+        self.db.execute("UPDATE actors SET seen=? WHERE id=?", (seen, self.a["id"]))
+        i = await self.ready()
+        original = await self.offer(self.a)
+        deadline, expires = self.db.execute(
+            "SELECT j.due,f.expires FROM jobs j JOIN offers f USING(order_id) WHERE j.order_id=?",
+            (i,),
+        ).fetchone()
+        self.assertAlmostEqual(deadline, seen + 60)
+        self.assertGreater(expires - deadline, 28)
+        replacement = await self.offer(self.b)
+        self.assertEqual(
+            (await self.c.post(original, headers=auth(self.a))).status_code, 409
+        )
+        self.assertEqual(
+            (await self.c.post(replacement, headers=auth(self.b))).status_code, 200
+        )
+        events = [
+            row[0]
+            for row in self.db.execute(
+                "SELECT event FROM history WHERE order_id=? ORDER BY seq", (i,)
+            )
+        ]
+        self.assertEqual(
+            events[-4:], ["OFFERED", "OFFER_EXPIRED", "OFFERED", "ASSIGNED"]
+        )
+
+    async def test_fresh_ping_preserves_original_offer_deadline(self):
+        seen = time.time() - 59
+        self.db.execute("UPDATE actors SET seen=? WHERE id=?", (seen, self.a["id"]))
+        i = await self.ready()
+        original = await self.offer(self.a)
+        expiry = self.db.execute(
+            "SELECT expires FROM offers WHERE order_id=?", (i,)
+        ).fetchone()[0]
+        (
+            await self.c.post(
+                "riders/" + self.a["id"] + "/location",
+                headers=auth(self.a),
+                json={"lat": 20, "lng": 79},
+            )
+        ).raise_for_status()
+        for _ in range(60):
+            due = self.db.execute(
+                "SELECT due FROM jobs WHERE order_id=?", (i,)
+            ).fetchone()[0]
+            if due == expiry:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(due, expiry)
+        self.assertEqual(await self.offer(self.a), original)
+        self.assertEqual(
+            (await self.c.post(original, headers=auth(self.a))).status_code, 200
+        )
+
+    async def test_late_ping_cannot_revive_an_offer_before_worker_wakes(self):
+        i = await self.ready()
+        original = await self.offer(self.a)
+        self.stale()
+        path = "riders/" + self.a["id"]
+        self.assertEqual(
+            (await self.c.get(path + "/offers", headers=auth(self.a))).json(),
+            {"offers": []},
+        )
+        (
+            await self.c.post(
+                path + "/location", headers=auth(self.a), json={"lat": 20, "lng": 79}
+            )
+        ).raise_for_status()
+        self.assertEqual(
+            (await self.c.post(original, headers=auth(self.a))).status_code, 409
+        )
+        self.assertIsNone(
+            self.db.execute("SELECT rider_id FROM orders WHERE id=?", (i,)).fetchone()[
+                0
+            ]
+        )
+
     async def test_timeout_and_support(self):
         i = await self.ready()
         path = await self.offer(self.a)
@@ -542,10 +622,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         import psycopg
         from cryptography.fernet import InvalidToken
 
+        from check_storage import check_storage
         from recovery import Vault
 
         url = os.environ["TEST_PG"]
         self.assertIn(urlparse(url).hostname, ("localhost", "127.0.0.1", "::1"))
+        secret = secrets.token_hex()
+        ok, msg = await asyncio.to_thread(check_storage, url, secret)
+        self.assertTrue(ok, msg)
+        self.assertIn("No checkpoint", msg)
         with psycopg.connect(url) as conn:
             self.assertIsNone(
                 conn.execute("SELECT to_regclass('tomato_checkpoint')").fetchone()[0],
@@ -553,7 +638,6 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             )
         self.proc.terminate()
         await asyncio.to_thread(self.proc.wait, 5)
-        secret = secrets.token_hex()
         self.env.update(RECOVERY_DATABASE_URL=url, RECOVERY_KEY=secret)
         await self.start_server()
         i = await self.ready()
@@ -561,6 +645,11 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         check = await self.c.post("ops/checkpoint", headers=self.admin())
         self.assertEqual(check.status_code, 200)
         self.assertTrue(check.json()["verified"])
+        public = await self.c.get("status")
+        self.assertEqual(public.json()["checkpoint_state"], "verified")
+        self.assertNotIn(secret, public.text)
+        self.assertNotIn(url, public.text)
+        self.assertNotIn(i, public.text)
         self.assertGreater(check.json()["sqlite_bytes"], check.json()["stored_bytes"])
         self.assertNotIn(i, check.text)
         self.assertEqual(
@@ -579,6 +668,17 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 "SELECT payload FROM tomato_checkpoint"
             ).fetchone()[0]
             self.assertNotIn(i.encode(), bytes(encrypted))
+        ok, msg = await asyncio.to_thread(check_storage, url, secret)
+        self.assertTrue(ok, msg)
+        self.assertIn("decrypted and verified", msg)
+        self.assertFalse(
+            (await asyncio.to_thread(check_storage, url, secrets.token_hex()))[0]
+        )
+        with psycopg.connect(url) as conn:
+            self.assertEqual(
+                conn.execute("SELECT payload FROM tomato_checkpoint").fetchone()[0],
+                encrypted,
+            )
         with self.assertRaises(InvalidToken):
             Vault(fresh, url, secrets.token_hex()).restore()
         self.assertFalse(os.path.exists(fresh))
@@ -1121,7 +1221,9 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             r = await self.c.post("ops/checkpoint", headers=headers)
             self.assertEqual(r.status_code, status)
             self.assertEqual(r.json()["error"]["code"], status)
-        self.assertFalse((await self.c.get("status")).json()["checkpoint_enabled"])
+        status = (await self.c.get("status")).json()
+        self.assertFalse(status["checkpoint_enabled"])
+        self.assertEqual(status["checkpoint_state"], "disabled")
 
     async def test_compound_support_is_grounded_and_read_only(self):
         i = (await self.create()).json()["id"]

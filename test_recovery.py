@@ -50,3 +50,50 @@ class SnapshotFormat(unittest.TestCase):
                 self.v.restore()
             self.assertFalse(self.path.exists())
             self.assertIsNone(self.v.last_verified)
+
+
+class CheckpointHealth(unittest.IsolatedAsyncioTestCase):
+    async def test_recovery_retries_read_back_and_clears_error(self):
+        v = Vault("unused", "unused", secrets.token_hex())
+        self.assertEqual(v.state, "pending")
+        with patch.object(v, "save", side_effect=RuntimeError), self.assertRaises(
+            RuntimeError
+        ):
+            await v.checkpoint()
+        self.assertEqual(v.state, "error")
+        v.revision = 1
+        v.verified_revision = 1
+        v.last_verified = 123
+        with patch.object(v, "save", return_value={}) as save:
+            await v.checkpoint()
+            save.assert_called_once_with(True)
+        self.assertEqual(v.failures, 1)
+        self.assertEqual(v.state, "verified")
+        v.revision = 2
+        self.assertEqual(v.state, "saved")
+
+
+class StorageProbe(unittest.TestCase):
+    def test_errors_and_missing_variables_never_expose_credentials(self):
+        import psycopg
+
+        from check_storage import check_storage
+
+        key = secrets.token_hex()
+        url = "postgresql://user:" + key + "@localhost/test"
+        for bad_url, bad_key in [
+            (None, key),
+            (url, None),
+            (url, "short"),
+            ("https://invalid", key),
+        ]:
+            self.assertFalse(check_storage(bad_url, bad_key)[0])
+        for exc in (
+            psycopg.OperationalError,
+            psycopg.errors.InsufficientPrivilege,
+            RuntimeError,
+        ):
+            with patch.object(Vault, "read_remote", side_effect=exc(url)):
+                ok, message = check_storage(url, key)
+                self.assertFalse(ok)
+                self.assertNotIn(key, message)

@@ -117,6 +117,15 @@ def order(i):
 def ping(a, lat, lng):
     previous = actor(a)
     t = now()
+    was_offline = previous["seen"] <= t - 60
+    if previous["seen"] and was_offline:
+        # A ping can beat the due worker after a long silence. Do not revive an
+        # old reservation. The worker still owns expiry history and redispatch.
+        sql(
+            """UPDATE offers SET expires=? WHERE rider_id=?
+               AND state='open' AND expires>?""",
+            (previous["seen"] + 60, a, previous["seen"] + 60),
+        )
     # Stationary riders still refresh the TTL. Avoid rewriting unchanged R-tree bounds.
     if previous["seen"] and (previous["lat"], previous["lng"]) == (lat, lng):
         sql("UPDATE actors SET seen=? WHERE id=?", (t, a))
@@ -126,7 +135,7 @@ def ping(a, lat, lng):
             "INSERT OR REPLACE INTO geo VALUES(?,?,?,?,?)",
             (previous["seq"], lat, lat, lng, lng),
         )
-    return previous["seen"] <= t - 60
+    return was_offline
 
 
 def load(r):
@@ -243,7 +252,7 @@ def nearest(o, t, radius):
     for r in rows:
         d = km(x, y, r["lat"], r["lng"])
         if d <= radius and (best is None or d < best[0]):
-            best = (d, r["id"])
+            best = (d, r)
             if d == 0:
                 break  # No eligible point can improve on an exact match.
     return best and best[1]
@@ -308,11 +317,22 @@ def replay_dispatch(i):
 
 def attempt_dispatch(i, t):
     o = order(i)
-    expired = sql(
-        "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",
-        (i, t),
+    held = one(
+        """SELECT f.id, f.expires, a.seen FROM offers f
+           JOIN actors a ON a.id=f.rider_id
+           WHERE f.order_id=? AND f.state='open'""",
+        i,
     )
-    if expired.rowcount:
+    if held:
+        # A new ping moves the freshness deadline, never the 30-second offer.
+        deadline = min(held["expires"], held["seen"] + 60)
+        if deadline > t:
+            sql("UPDATE jobs SET due=? WHERE order_id=?", (deadline, i))
+            return False
+        sql(
+            "UPDATE offers SET state='expired',expires=? WHERE id=?",
+            (deadline, held["id"]),
+        )
         record(i, "OFFER_EXPIRED")
     if o["status"] != "READY" or o["rider_id"]:
         sql("DELETE FROM jobs WHERE order_id=?", (i,))
@@ -325,13 +345,19 @@ def attempt_dispatch(i, t):
         return True
     radius, policy = dispatch_policy(o, t)
     rider = nearest(o, t, radius)
-    due = now() + (30 if rider else 1)
     if rider:
+        expires = now() + 30
+        due = min(expires, rider["seen"] + 60)
         record(i, "OFFERED", policy)
-        sql("INSERT INTO offers VALUES(?,?,?,?,'open')", (uid(), i, rider, due))
+        sql(
+            "INSERT INTO offers VALUES(?,?,?,?,'open')",
+            (uid(), i, rider["id"], expires),
+        )
+    else:
+        due = now() + 1
     # An empty rider pool is normal backpressure, not a worker failure.
     sql("UPDATE jobs SET due=? WHERE order_id=?", (due, i))
-    return bool(rider or expired.rowcount)
+    return bool(rider or held)
 
 
 worker_state = {"last_pass": 0.0, "failures": 0}

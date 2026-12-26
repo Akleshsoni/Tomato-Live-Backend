@@ -74,7 +74,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Tomato Live",
-    version="1.5",
+    version="1.6",
     responses={
         422: {"model": schemas.ErrorResponse, "description": "Validation error"},
         "default": {
@@ -548,12 +548,15 @@ def check_offer_access(u, rider_id):
 )
 async def offers(id: str, u: User):
     check_offer_access(u, id)
+    t = now()
+    if actor(id)["seen"] <= t - 60:
+        return {"offers": []}
     return {
         "offers": [
             dict(r)
             for r in sql(
                 "SELECT id offer_id,order_id,expires expires_at FROM offers WHERE rider_id=? AND state='open' AND expires>?",
-                (id, now()),
+                (id, t),
             )
         ]
     }

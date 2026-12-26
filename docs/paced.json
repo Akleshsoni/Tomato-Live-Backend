@@ -1,5 +1,5 @@
 {
-  "elapsed_seconds": 115.01,
+  "elapsed_seconds": 115.71,
   "delivered": 300,
   "riders": 100,
   "duplicate_assignments": 0,
@@ -7,11 +7,11 @@
   "peak_active": 2,
   "ready_to_first_offer_seconds": {
     "p50": 0.001,
-    "p95": 0.002,
-    "max": 0.008
+    "p95": 0.005,
+    "max": 0.012
   },
-  "ready_to_accept_p95_seconds": 0.588,
-  "two_stop_routes": 49,
+  "ready_to_accept_p95_seconds": 1.088,
+  "two_stop_routes": 51,
   "restaurants": 5,
   "customers": 300,
   "verified_streams": 300,

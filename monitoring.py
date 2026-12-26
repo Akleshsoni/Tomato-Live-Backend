@@ -120,12 +120,9 @@ def status():
         warnings.append("Elevated server errors")
     if len(samples) >= 20 and p95 > 1000:
         warnings.append("High API latency")
-    if (
-        vault
-        and vault.failures
-        and (not vault.last_success or t - vault.last_success > 90)
-    ):
-        warnings.append("Recovery checkpoint delayed")
+    checkpoint_state = vault.state if vault else "disabled"
+    if checkpoint_state == "error":
+        warnings.append("Recovery checkpoint failed")
     return {
         "status": "degraded" if warnings else "ok",
         "alerts": warnings,
@@ -141,6 +138,7 @@ def status():
         "oldest_due_ms": round(backlog * 1000),
         "road_coverage": "Central Nagpur",
         "checkpoint_enabled": vault is not None,
+        "checkpoint_state": checkpoint_state,
     }
 
 

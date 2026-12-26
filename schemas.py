@@ -1,5 +1,7 @@
 """Public response contracts shared across endpoints and Swagger."""
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -147,6 +149,7 @@ class ServiceStatus(BaseModel):
     oldest_due_ms: int
     road_coverage: str
     checkpoint_enabled: bool
+    checkpoint_state: Literal["disabled", "pending", "saved", "verified", "error"]
 
 
 class Checkpoint(BaseModel):

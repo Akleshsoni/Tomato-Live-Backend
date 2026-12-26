@@ -39,7 +39,7 @@
 
 ## Project overview
 
-When a restaurant marks an order ready, Tomato Live finds the nearest rider with room for another delivery. The rider has 30 seconds to accept. Once assigned, the customer can follow the rider's location and estimated arrival through a live event stream.
+When a restaurant marks an order ready, Tomato Live finds the nearest rider with room for another delivery. An online rider has 30 seconds to accept. Once assigned, the customer can follow the rider's location and estimated arrival through a live event stream.
 
 The API and dispatch worker run in one FastAPI process. SQLite stores orders, payment events, offers and queued jobs. An R-tree index narrows the rider search before the worker calculates distances.
 
@@ -60,7 +60,7 @@ Open [Tomato Live](https://tomato-live-backend.onrender.com/) and select **Run r
 
 Open [the console](https://tomato-live-backend.onrender.com/) and select **Run live demo**. Two synthetic orders from the same kitchen go through signed payments, the queue and real offer acceptance. Switch between Order A and Order B and ask where the second order is. The second ETA accounts for the first stop until delivery.
 
-Try “मेरा ऑर्डर कब आएगा?”, “payment hua hai?” or “Last update?” in Order support. Open **Service health** for a chart of the last 24 first-offer times, queued jobs, retries and paused jobs. The chart uses service-wide observations.
+Try “मेरा ऑर्डर कब आएगा?”, “payment hua hai?” or “Last update?” in Order support. Open **Service health** for a chart of the last 24 first-offer times, queued jobs, retries, paused jobs and the latest remote backup state. The chart uses service-wide observations.
 
 The illustrated map uses accelerated GPS pings to finish in about 20 seconds. A demo has its own rider pool and a short-lived, read-only viewer token. It requires `ENABLE_EVAL=true`. No login or personal location is needed.
 
@@ -68,7 +68,9 @@ Routing data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyr
 
 ### Recover from a missing rider
 
-If GPS goes silent for 60 seconds, the app hides the rider position and ETA. The restaurant can request another rider only after confirming that the food is still at the kitchen. A pickup that wins the race blocks the switch. A successful switch invalidates the former rider's access. [See the transaction and failure cases](ARCHITECTURE.md#recovering-a-delivery).
+Before acceptance, the worker checks the earlier of the 30-second offer deadline and 60 seconds since the last ping. An offline rider's reservation expires immediately at that boundary. A fresh ping keeps the original offer deadline. A rider who returns after going offline must wait for a new offer.
+
+After acceptance, losing GPS for 60 seconds hides the rider position and ETA. The restaurant can request another rider only after confirming that the food is still at the kitchen. A pickup that wins the race blocks the switch. A successful switch invalidates the former rider's access. [See the transaction and failure cases](ARCHITECTURE.md#recovering-a-delivery).
 
 ## Dispatch pipeline
 
@@ -132,19 +134,21 @@ On the v1.2 deployment, the two-order demo reached `DELIVERED` on both streams. 
 
 This local run used one restaurant, one customer, co-located destinations and two-second simulated trips. The client sent the entire order burst before accepting offers. With 200 available slots, some of the 300 orders had to wait for capacity. The audit replayed committed assignments and deliveries, checked foreign keys and confirmed an empty queue. Results vary by machine. The organizer's simulator and sustained daily traffic have yet to be evaluated.
 
+A [second burst on 26 December](docs/burst-v1.6.json) completed 300 orders in 15.18 seconds while the integration suite ran on the same host. Peak load was two orders per rider, with zero duplicate assignments and zero capacity violations. The first-offer p95 was 4.52 seconds. The two runs used different software versions and machine loads.
+
 ### Paced traffic with one tracking subscription per order
 
-The [v1.5 paced run](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
+The [v1.6 paced run on 26 December 2026](docs/paced.json) used five restaurants, 300 distinct customers, randomized addresses in central Nagpur and 100 riders sending synthetic pings every five seconds. It submitted 30 waves of 10 orders, spaced 3.8 seconds apart. Each accepted delivery was held for four seconds. Earlier orders were already in transit while new orders were being placed.
 
 | Local measurement | Result |
 | --- | ---: |
 | Deliveries completed / customer streams verified | 300 / 300 |
-| Total time including pacing | 115.01 s |
-| Ready to first offer · p95 | 0.002 s |
-| Ready to acceptance · p95 | 0.588 s |
+| Total time including pacing | 115.71 s |
+| Ready to first offer · p95 | 0.005 s |
+| Ready to acceptance · p95 | 1.088 s |
 | Duplicate assignments / capacity violations | 0 / 0 |
 
-The [v1.4 paced run](docs/previous-paced.json) measured 51 ms p95 from READY to first offer. v1.5 signals the worker after commit, removing most of the wait for a polling tick. These are individual local measurements. Full capacity still dominates tail latency in the burst above.
+In earlier runs, p95 from READY to first offer was [2 ms on v1.5](docs/paced-v1.5.json) and [51 ms on v1.4](docs/previous-paced.json). Since v1.5, a commit signals the worker immediately. These are single measurements on a shared test host. The v1.6 run overlapped with integration tests. In the burst above, full capacity still dominates tail latency.
 
 [The test driver](paced.py) checks the order and rider on every stream, a non-null ETA before pickup, a pickup event and a terminal delivery with no ETA. The 300 streams are spread over the run. This measures local HTTP behavior under a specific workload. Public network latency, cold starts and the competition's workload can change the results.
 
@@ -332,7 +336,7 @@ Admins can review the 500 oldest open orders and their delay signals at `GET /ap
 | --- | --- | --- |
 | `GET /api/riders/{id}/route` | Matching rider | Active pickup groups, ordered delivery stops and batch status |
 | `GET /api/orders/{id}/timeline` | Owner, admin or scoped demo viewer | Committed milestones in sequence, with Unix timestamps and dispatch policy |
-| `GET /api/status` | Public | First-offer times, API p95, worker heartbeat, queue counters, alerts and checkpoint flag |
+| `GET /api/status` | Public | First-offer times, API p95, worker heartbeat, queue counters, alerts and checkpoint verification state |
 | `GET /api/ops/incidents` | Admin | Up to 100 failed dispatches and 100 active deliveries without fresh GPS. No contact details or coordinates. |
 | `POST /api/ops/dispatch/{id}/retry` | Admin | After correcting an error, replay a paused dispatch once. An empty body is sufficient. |
 | `POST /api/ops/checkpoint` | Admin | Save an encrypted remote copy and verify it in a disposable directory. Limited to one request per 30 seconds. |
@@ -351,9 +355,9 @@ python -m unittest -v
 
 The suite includes concurrent order and payment requests, a race between 20 accept calls, capacity reservations, offline exclusion, late acceptance, cancellation, route eligibility, authorization, rate limits, demo isolation, SSE transitions, a restart with a pending offer, missed events across a restart, invalid tracking cursors, the SQL assignment guard, scoped demo permissions, multilingual support, metrics and road routing against a reference Dijkstra search.
 
-One additional test, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposable, empty loopback PostgreSQL database. It restarts the app on a fresh path, checks the original order, pending offer and token, and exercises wrong-key and stale-write handling. The test leaves its checkpoint table in that test database. Never use a production database for this check.
+One of these tests, `test_loss_of_local_disk`, needs `TEST_PG` set to a disposable, empty loopback PostgreSQL database. It restarts the app on a fresh path, checks the original order, pending offer and token, and exercises wrong-key and stale-write handling. The test leaves its checkpoint table in that test database. Never use a production database for this check.
 
-All **45 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **94.1%** across the API and worker modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
+All **50 tests** passed locally with a temporary PostgreSQL server. The [statement coverage report](docs/coverage.txt) measured **94.3%** across the tracked Python modules, including Uvicorn subprocesses. See [.coveragerc](.coveragerc) for exclusions. Coverage measures executed statements and cannot prove every scheduling interleaving is correct.
 
 ```bash
 # Optional coverage run on Linux with TEST_PG pointing to a fresh disposable database
@@ -388,7 +392,7 @@ Use an isolated instance you control. Start with an empty database for each run 
 
 ### Bounded live check
 
-On an evaluation service you operate with `ENABLE_EVAL=true`, run `python verify_live.py https://YOUR-SERVICE`. This creates four independent two-order demos. It verifies eight SSE streams, changing coordinates, road ETAs, one assignment per order and a complete timeline. The reported offer and assignment timings use server-recorded milestones. Time to the first frame also includes the network and demo setup. The script prints aggregate measurements without bearer tokens or identifiers.
+On an evaluation service you operate with `ENABLE_EVAL=true`, run `python verify_live.py https://YOUR-SERVICE`. The check reads Swagger and verifies the ten required method/path pairs. It races 20 accept requests for one test offer, reads the committed result, then creates four independent two-order demos. It verifies eight SSE streams, changing coordinates, road ETAs, one assignment per order and a complete timeline. It also checks English and Hindi support answers against a delivered order and reports the backup state separately. The reported offer and assignment timings use server-recorded milestones. Time to the first frame also includes the network and demo setup. The script prints aggregate measurements without bearer tokens or identifiers.
 
 ## Deployment
 
@@ -405,22 +409,31 @@ docker build -t tomato .
 docker run --env-file .env -p 8000:8000 -v tomato-data:/data tomato
 ```
 
-Use [health](https://tomato-live-backend.onrender.com/health) to check the database and dispatch worker and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. The [live check](#live-order-check) covered one order. Local restart tests retain the database file. Continuous uptime, hosted persistence and the full competition load remain unverified.
+Use [health](https://tomato-live-backend.onrender.com/health) to check the database and dispatch worker and [Swagger UI](https://tomato-live-backend.onrender.com/docs) for the API contract. See [live checks](#live-order-check) and [how to repeat them](#bounded-live-check). Local restart tests retain the database file. Continuous uptime, hosted persistence and the full competition load remain unverified.
 
 > [!IMPORTANT]
 > The free Render instance can sleep and its local SQLite data can disappear on restart or redeployment. For continuous evaluation through 31 January 2027, use one always-on replica with a persistent volume mounted at `/data`, writable by UID 10001. Keep HTTPS and streaming enabled, disable proxy buffering and use the host-provided `PORT`.
 
 ### Recovery on a single instance
 
-A writable persistent volume is the simplest way to retain SQLite. For a small demo with ephemeral storage, an optional recovery path saves encrypted snapshots to a separate PostgreSQL database. This option is disabled by default. [View the running configuration flag](https://tomato-live-backend.onrender.com/api/status) in `checkpoint_enabled`. An enabled flag alone does not prove a successful save.
+A writable persistent volume is the simplest way to retain SQLite. For a small demo with ephemeral storage, an optional recovery path saves encrypted snapshots to a separate PostgreSQL database. This option is disabled by default. Check [live status](https://tomato-live-backend.onrender.com/api/status). `checkpoint_enabled` reports configuration. `checkpoint_state` reports the latest known local outcome.
+
+| State | Meaning |
+| --- | --- |
+| `disabled` | The running process has no remote database URL. |
+| `pending` | Storage is configured and the first save is due. |
+| `verified` | This process validated the current revision after reading it back or restoring it. |
+| `saved` | A newer upload committed without a separate read-back check. |
+| `error` | The last attempt failed. The next scheduled attempt retries with verification. |
 
 1. Use an isolated PostgreSQL database per environment and a role that owns the checkpoint table. The app enables row-level security on this table. Keep it outside any publicly exposed API. Configure its URL as `RECOVERY_DATABASE_URL` in the host's secret settings. Use a trusted TLS certificate for remote connections.
 2. Generate a separate key once with `python -c "import secrets; print(secrets.token_hex(32))"`. Keep `RECOVERY_KEY` and `JWT_SECRET` stable and outside the repository. Retain them securely for recovery.
-3. Start one instance. Create a test order, wait for a successful checkpoint and check `diagnostics.checkpoint_time` through the admin metrics endpoint. Rehearse restore with a disposable instance and the original instance stopped. See [failure cases](ARCHITECTURE.md#recovery-boundaries).
+3. Optional before deployment, run `python check_storage.py` in the checkout with the two recovery variables set privately in the environment or a local, ignored `.env`. The command checks the schema and plans writes in a transaction it rolls back. It validates an existing encrypted snapshot in a temporary directory. No live SQLite file is opened. A pass does not establish network access from the hosting provider.
+4. Start one instance. Create a test order, wait for a successful checkpoint and check `diagnostics.checkpoint_time` through the admin metrics endpoint. Rehearse restore with a disposable instance and the original instance stopped. See [failure cases](ARCHITECTURE.md#recovery-boundaries).
 
 For a manual check call `POST /api/ops/checkpoint` with an admin bearer token. On success it returns `verified`, `revision`, `sqlite_bytes` and `stored_bytes`. The service reads the encrypted bytes back, checks the revision, decrypts a temporary copy and runs database consistency checks. The live file stays in place. Disabled storage returns 409. Verification failure returns 503. Check `diagnostics.last_verified_at` for the latest successful verification.
 
-The test restores a local deployment. The live service needs separate storage configuration. Periodic snapshots cannot guarantee zero data loss or keep the service awake.
+The restore test runs locally. Check the hosted service separately after any change to its settings. Periodic snapshots cannot guarantee zero data loss or keep the service awake.
 
 ## Project documentation
 
@@ -461,5 +474,6 @@ The test restores a local deployment. The live service needs separate storage co
 | 21 Dec 2026 | OpenAI Codex | Implemented restaurant-confirmed reassignment, isolated dispatch retries, an admin incident list, order-specific dispatch explanations, operational charts, coverage checks and the 1,000-order simulator. Tested race conditions, stale GPS, fault recovery and desktop and mobile layouts. |
 | 21 Dec 2026 | OpenAI Codex | Added the live offer race, database assignment guard, resumable tracking and seven integration tests. Checked the desktop and mobile demo, ran the test suite with a disposable PostgreSQL instance and audited local dispatch workloads. |
 | 21–22 Dec 2026 | OpenAI Codex | Implemented after-commit worker notifications, stationary GPS updates, compound support questions, checkpoint verification, local Compose persistence and an eight-stream live check. Added regression tests and compared local workload measurements. |
+| 26 Dec 2026 | OpenAI Codex | Added a GPS freshness check for open offers, backup verification states and a storage check that rolls back its changes. Extended the live checker to cover the API contract, concurrent acceptance and support. Tested rider timeouts, recovery, desktop and mobile layouts. |
 
 The web interface bundles [DM Sans under the SIL Open Font License](web/OFL.txt).
